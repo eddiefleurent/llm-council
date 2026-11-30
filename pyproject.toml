@@ -87,3 +87,20 @@ indent-style = "space"
 
 # Use stable formatting features
 docstring-code-format = true
+
+[tool.pytest.ini_options]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+minversion = "7.0"
+testpaths = ["tests"]
+addopts = "-v -ra --showlocals --strict-markers -W default"
+markers = [
+    "unit: Unit tests that test individual components in isolation",
+    "integration: Integration tests that test multiple components together",
+    "e2e: End-to-end tests with fake external services",
+    "live: Tests that require live OpenRouter API access and spend money",
+    "slow: Tests that take significant time to run",
+    "asyncio: Tests that use async/await",
+]
+asyncio_mode = "auto"
