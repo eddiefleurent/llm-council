@@ -279,6 +279,23 @@ async def test_run_endpoints_replay_with_after_seq_and_last_event_id(
         assert resp_q.status_code == 400
 
 
+async def test_error_event_and_failed_run_status_are_persisted_together(app_client):
+    storage.create_conversation("conv-error-run")
+    run_id = run_manager.create_run("conv-error-run", "council", "peer")
+    sink = main._RunEventSink(run_id)
+
+    await sink.put({"type": "error", "message": "Generation failed"})
+
+    run = run_manager.get_run(run_id)
+    assert run is not None
+    assert run["status"] == "failed"
+    assert run["error"] == "Generation failed"
+    assert [event async for event in run_manager.stream_events(run_id)] == [
+        (1, {"type": "error", "message": "Generation failed"})
+    ]
+    assert run_manager.fail_stale_running_runs() == 0
+
+
 async def test_reattach_live_running_run_streams_until_complete(app_client):
     storage.create_conversation("conv-live")
     run_id = run_manager.create_run("conv-live", "council", "peer")

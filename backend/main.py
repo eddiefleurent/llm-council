@@ -1011,14 +1011,16 @@ class _RunEventSink:
             return
 
         if event_type == "error":
-            run_manager.publish_event(self.run_id, event)
             if not self.completed:
                 run_manager.complete_run(
                     self.run_id,
                     "failed",
                     error=event.get("message") or "Generation failed",
+                    terminal_event=event,
                 )
                 self.completed = True
+            else:
+                run_manager.publish_event(self.run_id, event)
             return
 
         run_manager.publish_event(self.run_id, event)
