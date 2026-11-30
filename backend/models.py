@@ -66,6 +66,13 @@ _cache = ModelsCache()
 _cache_lock = asyncio.Lock()
 
 
+def get_cached_catalog() -> dict[str, ModelInfo] | None:
+    """Return cached models by ID if populated and fresh (no network call)."""
+    if not _cache.is_stale() and _cache.models_by_id:
+        return _cache.models_by_id
+    return None
+
+
 # Priority providers - these appear at the top of the selection UI
 PRIORITY_PROVIDERS = [
     "openai",

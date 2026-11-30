@@ -24,6 +24,9 @@ The existing message and message/stream routes accept an optional review mode:
 - `analyst`: the configured chairman performs one review, followed by a separate
   synthesis call. With N panelists, this uses N+2 primary completions instead of
   2N+1. Actual costs depend on tokens, models, search and retries.
+- `debate`: runs `peer` reviews, then when reviewers disagree on `#1` and enough
+  time remains above the Stage 3 reserve, runs one bounded rebuttal pass for the
+  top two candidates before synthesis (otherwise skips with `rebuttal_skipped`).
 
 No default quality advantage is assumed. The API returns each successful review as
 `review.evaluation` plus `review.final_ranking`, with `parsed_ranking` and the raw
@@ -71,7 +74,7 @@ Each review must contain two fields and nothing else:
 - Saved conversations retain their original review payloads. New `evaluation`
   text is preferred for display; older findings JSON remains readable without
   interpreting its findings as ranking explanations.
-- Prompt version `evidence-v2` invalidates old checkpoints; it does not migrate
+- Prompt version `evidence-v3` invalidates old checkpoints; it does not migrate
   historical messages or rewrite old runtime records. Saved Stage 3 responses
   keep their original inputs.
 
@@ -86,14 +89,16 @@ Each review must contain two fields and nothing else:
   (`COUNCIL_DEADLINE_SECONDS`). A resume gets a fresh deadline. Context
   summarization is separately bounded to 60 seconds.
 - Title generation has a 30-second deadline and 128 output tokens. Panel and
-  review outputs have 4096-token limits; synthesis has 8192. These limits also
+  review outputs default to 8192-token limits, rebuttals to 2048, and synthesis
+  to 12288 (clamped to fit each model's context length). These limits also
   constrain reasoning tokens where the provider counts them toward completion.
 - Input size is checked against model catalog context lengths, reserving output
   capacity. If discovery is unavailable, the conservative fallback is 32000.
-- Context preparation has a 48000 estimated-token budget. UTF-8 byte counts plus
-  message overhead are used as a deliberately conservative estimate, not an exact
-  tokenizer. This can reject inputs that a particular model could fit. Evidence
-  is never silently trimmed to make an oversized stage fit.
+- Context preparation scales dynamically up to 128000 estimated tokens from the
+  cached catalog's minimum model context length minus output and council reserves,
+  falling back to 48000 when no fresh catalog is cached. A UTF-8 character/byte
+  heuristic (`ceil(utf8_bytes / 3.5) + 8`) is used instead of a model-specific
+  tokenizer. Evidence is never silently trimmed to make an oversized stage fit.
 - Older history is summarized in chunks, preserving explicit constraints, facts,
   decisions, rejected options, and unresolved questions. Recent turns are retained
   verbatim when they fit. Summaries are model-generated and can still lose detail;

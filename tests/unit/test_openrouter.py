@@ -346,3 +346,190 @@ async def test_total_deadline_bounds_retries(monkeypatch):
     assert len(calls) == 1
     assert result.latency_seconds < 1
     await asyncio.sleep(0)
+
+
+async def test_on_delta_streams_primary_nonempty_chunks_and_ignores_secondary(
+    monkeypatch,
+):
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(
+        lambda request: _sse_response(
+            {
+                "choices": [
+                    {"index": 0, "delta": {"content": ""}},
+                    {"index": 1, "delta": {"content": "ignored"}},
+                ]
+            },
+            {
+                "choices": [
+                    {"index": 0, "delta": {"content": "Hello"}},
+                    {"index": 1, "delta": {"content": " nope"}},
+                ]
+            },
+            {"choices": [{"index": 0, "delta": {"content": None}}]},
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": " world"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+    )
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    )
+    deltas: list[str] = []
+
+    async def collect(chunk: str) -> None:
+        deltas.append(chunk)
+
+    result = await openrouter.query_model(
+        "model", [{"role": "user", "content": "q"}], on_delta=collect
+    )
+    assert result["content"] == "Hello world"
+    assert deltas == ["Hello", " world"]
+
+
+async def test_on_delta_fires_once_for_plain_json_fallback(monkeypatch):
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "id": "gen-json",
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "fallback text"}}
+                ],
+            },
+        )
+    )
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    )
+    deltas: list[str] = []
+
+    async def collect(chunk: str) -> None:
+        deltas.append(chunk)
+
+    result = await openrouter.query_model(
+        "model", [{"role": "user", "content": "q"}], on_delta=collect
+    )
+    assert result["content"] == "fallback text"
+    assert deltas == ["fallback text"]
+
+
+async def test_on_delta_retry_on_error_frame_returns_clean_content(monkeypatch):
+    real_client = httpx.AsyncClient
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return _sse_response({"error": {"code": 503, "message": "busy"}})
+        return _sse_response(
+            {"choices": [{"delta": {"content": "clean"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    deltas: list[str] = []
+
+    async def collect(chunk: str) -> None:
+        deltas.append(chunk)
+
+    result = await openrouter.query_model(
+        "model", [{"role": "user", "content": "q"}], on_delta=collect
+    )
+    assert result["content"] == "clean"
+    assert result["attempts"] == 2
+    assert deltas == ["clean"]
+
+
+async def test_partial_deltas_before_retry_triggers_on_reset(monkeypatch):
+    real_client = httpx.AsyncClient
+    calls = []
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return _sse_response(
+                {"choices": [{"delta": {"content": "partial-1 "}}]},
+                done=False,
+            )
+        return _sse_response(
+            {"choices": [{"delta": {"content": "clean-2"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    events: list[str] = []
+
+    async def on_delta(chunk: str) -> None:
+        events.append(f"delta:{chunk}")
+
+    async def on_reset() -> None:
+        events.append("reset")
+
+    result = await openrouter.query_model(
+        "model",
+        [{"role": "user", "content": "q"}],
+        on_delta=on_delta,
+        on_reset=on_reset,
+    )
+    assert result["content"] == "clean-2"
+    assert result["attempts"] == 2
+    assert events == ["delta:partial-1 ", "reset", "delta:clean-2"]
+
+
+async def test_on_delta_and_on_reset_exceptions_do_not_cause_model_query_error(
+    monkeypatch,
+):
+    real_client = httpx.AsyncClient
+    calls = []
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return _sse_response(
+                {"choices": [{"delta": {"content": "broken"}}]},
+                done=False,
+            )
+        return _sse_response(
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    async def bad_delta(_chunk: str) -> None:
+        raise RuntimeError("sink write failed")
+
+    async def bad_reset() -> None:
+        raise RuntimeError("reset sink failed")
+
+    result = await openrouter.query_model(
+        "model",
+        [{"role": "user", "content": "q"}],
+        on_delta=bad_delta,
+        on_reset=bad_reset,
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "ok"

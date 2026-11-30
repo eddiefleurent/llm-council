@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any, Literal
 
 from anyio import to_thread
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, model_validator
@@ -22,12 +22,13 @@ from .config import (
     get_council_config,
     save_council_config,
 )
-from .context import ContextBudgetError, build_context_messages
+from .context import ContextBudgetError, build_context_messages, compute_context_budget
 from .council import (
     chairman_direct_response,
     generate_conversation_title,
     run_full_council,
 )
+from .engine import run_manager
 from .file_ingestion import (
     AttachmentPayload,
     build_attachment_context_block,
@@ -35,6 +36,7 @@ from .file_ingestion import (
 )
 from .models import (
     get_available_models,
+    get_cached_catalog,
     get_models_for_provider,
     get_models_grouped_by_provider,
     validate_model_ids,
@@ -61,7 +63,14 @@ _background_tasks: set[asyncio.Task] = set()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan handler for startup and shutdown events."""
-    # Startup: Log configuration
+    # Startup: Fail any runs left in running state from a previous process
+    stale_count = run_manager.fail_stale_running_runs()
+    if stale_count:
+        logger.warning(
+            "Marked %d stale running run(s) as failed on startup", stale_count
+        )
+
+    # Log configuration
     config = get_council_config()
     print("\n" + "=" * 60)
     print("LLM Council Configuration")
@@ -96,7 +105,7 @@ app.add_middleware(
     allow_origins=get_cors_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
 )
 
 
@@ -115,7 +124,7 @@ class SendMessageRequest(BaseModel):
     mode: Literal["council", "chairman"] = (
         "council"  # "council" (full 3-stage) or "chairman" (direct chairman only)
     )
-    review_mode: Literal["peer", "analyst"] = "peer"
+    review_mode: Literal["peer", "analyst", "debate"] = "peer"
     attachment: AttachmentPayload | None = None
 
     @model_validator(mode="after")
@@ -460,6 +469,7 @@ async def delete_conversations(confirm: bool = False):
                 detail="Cannot delete conversations while responses are in progress.",
             )
         storage.delete_all_conversations()
+        run_manager.delete_all_runs()
     return {"status": "ok"}
 
 
@@ -476,6 +486,8 @@ async def delete_conversation(conversation_id: str):
             deleted = storage.delete_conversation(conversation_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
+        if deleted:
+            run_manager.delete_runs_for_conversation(conversation_id)
 
     if not deleted:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -656,6 +668,23 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
         )
 
         try:
+            # Get conversation-specific config
+            conv_config = storage.get_conversation_config(conversation_id)
+            council_models = conv_config["council_models"]
+            chairman_model = conv_config["chairman_model"]
+            web_search_enabled = conv_config.get("web_search_enabled", False)
+
+            target_models = (
+                [chairman_model]
+                if request.mode == "chairman"
+                else [*council_models, chairman_model]
+            )
+            max_context_tokens = compute_context_budget(
+                target_models,
+                catalog=get_cached_catalog(),
+                council_size=1 if request.mode == "chairman" else len(council_models),
+            )
+
             # Build context messages from conversation history
             # Re-fetch conversation to get the user message we just added
             conversation = storage.get_conversation(conversation_id)
@@ -664,13 +693,9 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
             messages = await build_context_messages(
                 conversation["messages"][:-1],  # Exclude the user message we just added
                 user_content_for_context,
+                max_context_tokens=max_context_tokens,
+                summary_model=chairman_model,
             )
-
-            # Get conversation-specific config
-            conv_config = storage.get_conversation_config(conversation_id)
-            council_models = conv_config["council_models"]
-            chairman_model = conv_config["chairman_model"]
-            web_search_enabled = conv_config.get("web_search_enabled", False)
 
             if request.mode == "chairman":
                 # Chairman-only mode
@@ -823,8 +848,13 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
     is_first_message = len(conversation["messages"]) == 0
 
     try:
+        run_id = run_manager.create_run(
+            conversation_id, request.mode, request.review_mode
+        )
+        run_manager.publish_event(run_id, {"type": "run_started", "run_id": run_id})
+        event_sink = _RunEventSink(run_id)
+
         if request.mode == "chairman":
-            event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
             worker_task = asyncio.create_task(
                 _run_chairman_stream_worker(
                     conversation_id,
@@ -832,27 +862,26 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
                     user_content_for_context,
                     attachment_payload,
                     is_first_message,
-                    event_queue,
+                    event_sink,
                 )
             )
             _attach_active_generation_cleanup(
-                worker_task, conversation_id=conversation_id
+                worker_task, conversation_id=conversation_id, run_sink=event_sink
             )
             _attach_worker_exception_logger(
                 worker_task, conversation_id=conversation_id, mode="chairman"
             )
             return StreamingResponse(
-                _stream_from_queue(
+                _stream_run_events(
                     conversation_id,
                     "chairman",
-                    event_queue,
+                    run_id,
                     worker_task,
                 ),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
             )
 
-        event_queue = asyncio.Queue()
         worker_task = asyncio.create_task(
             _run_council_stream_worker(
                 conversation_id,
@@ -860,19 +889,21 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
                 user_content_for_context,
                 attachment_payload,
                 is_first_message,
-                event_queue,
+                event_sink,
                 request.review_mode,
             )
         )
-        _attach_active_generation_cleanup(worker_task, conversation_id=conversation_id)
+        _attach_active_generation_cleanup(
+            worker_task, conversation_id=conversation_id, run_sink=event_sink
+        )
         _attach_worker_exception_logger(
             worker_task, conversation_id=conversation_id, mode="council"
         )
         return StreamingResponse(
-            _stream_from_queue(
+            _stream_run_events(
                 conversation_id,
                 "council",
-                event_queue,
+                run_id,
                 worker_task,
             ),
             media_type="text/event-stream",
@@ -884,24 +915,139 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
         raise
 
 
-def _serialize_sse_event(event: dict[str, Any]) -> str:
-    """Serialize an event as an SSE data frame."""
+@app.get("/api/runs/{run_id}")
+async def get_run_status(run_id: str):
+    """Get status, metadata, last_seq, and result for a run."""
+    run = run_manager.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+_MAX_SQLITE_INT64 = (2**63) - 1
+
+
+def _parse_seq_param(raw: str, label: str) -> int:
+    """Parse a non-negative 64-bit integer sequence cursor strictly from digits."""
+    value = raw.strip()
+    if not value or not value.isascii() or not value.isdigit():
+        raise HTTPException(status_code=400, detail=f"Invalid {label}")
+    parsed = int(value)
+    if parsed > _MAX_SQLITE_INT64:
+        raise HTTPException(status_code=400, detail=f"{label} out of range")
+    return parsed
+
+
+@app.get("/api/runs/{run_id}/events")
+async def stream_run_events(
+    run_id: str,
+    after_seq: str | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+):
+    """Replay missed events and stream live SSE updates for a run."""
+    run = run_manager.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    if after_seq is not None:
+        start_seq = _parse_seq_param(after_seq, "after_seq")
+    elif last_event_id is not None and last_event_id.strip():
+        start_seq = _parse_seq_param(last_event_id, "Last-Event-ID header")
+    else:
+        start_seq = 0
+
+    async def event_generator():
+        async for seq, event in run_manager.stream_events(run_id, after_seq=start_seq):
+            if event is None:
+                yield ": ping\n\n"
+            else:
+                yield _serialize_sse_event(event, seq=seq)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+@app.get("/api/conversations/{conversation_id}/active-run")
+async def get_conversation_active_run(conversation_id: str):
+    """Get the active or most recent run for a conversation."""
+    conversation = storage.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"run": run_manager.get_active_or_latest_run(conversation_id)}
+
+
+class _RunEventSink:
+    """Queue-compatible sink forwarding worker events into RunManager."""
+
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        self.completed = False
+        self.result: dict[str, Any] | None = None
+
+    async def put(self, event: dict[str, Any] | None) -> None:
+        if event is None:
+            if not self.completed:
+                run_manager.complete_run(
+                    self.run_id,
+                    "failed",
+                    error="Generation ended without completion",
+                )
+                self.completed = True
+            return
+
+        event_type = event.get("type")
+        if event_type == "complete":
+            run_manager.publish_event(self.run_id, event)
+            if not self.completed:
+                run_manager.complete_run(self.run_id, "complete", result=self.result)
+                self.completed = True
+            return
+
+        if event_type == "error":
+            run_manager.publish_event(self.run_id, event)
+            if not self.completed:
+                run_manager.complete_run(
+                    self.run_id,
+                    "failed",
+                    error=event.get("message") or "Generation failed",
+                )
+                self.completed = True
+            return
+
+        run_manager.publish_event(self.run_id, event)
+
+
+def _serialize_sse_event(event: dict[str, Any], seq: int | None = None) -> str:
+    """Serialize an event as an SSE frame with optional event ID."""
+    if seq is not None:
+        return f"id: {seq}\ndata: {json.dumps(event)}\n\n"
     return f"data: {json.dumps(event)}\n\n"
 
 
-async def _emit_stream_event(
-    event_queue: asyncio.Queue[dict[str, Any] | None], event: dict[str, Any]
-) -> None:
+async def _emit_stream_event(event_queue: Any, event: dict[str, Any]) -> None:
     """Queue an SSE event for the active stream client."""
     await event_queue.put(event)
 
 
 def _attach_active_generation_cleanup(
-    worker_task: asyncio.Task[None], *, conversation_id: str
+    worker_task: asyncio.Task[None],
+    *,
+    conversation_id: str,
+    run_sink: _RunEventSink | None = None,
 ) -> None:
     """Release active-generation tracking when worker exits."""
 
-    def _on_done(_: asyncio.Task[None]) -> None:
+    def _on_done(task: asyncio.Task[None]) -> None:
+        if run_sink is not None and not run_sink.completed:
+            error_msg = (
+                "Generation cancelled" if task.cancelled() else "Generation failed"
+            )
+            run_manager.complete_run(run_sink.run_id, "failed", error=error_msg)
+            run_sink.completed = True
+
         async def _cleanup():
             async with generations_lock:
                 active_generations.discard(conversation_id)
@@ -937,19 +1083,19 @@ def _attach_worker_exception_logger(
     worker_task.add_done_callback(_on_done)
 
 
-async def _stream_from_queue(
+async def _stream_run_events(
     conversation_id: str,
     mode: str,
-    event_queue: asyncio.Queue[dict[str, Any] | None],
+    run_id: str,
     worker_task: asyncio.Task[None],
 ):
-    """Yield SSE events from a queue while worker runs in background."""
+    """Yield SSE events from RunManager while worker runs in background."""
     try:
-        while True:
-            event = await event_queue.get()
+        async for seq, event in run_manager.stream_events(run_id, after_seq=0):
             if event is None:
-                break
-            yield _serialize_sse_event(event)
+                yield ": ping\n\n"
+            else:
+                yield _serialize_sse_event(event, seq=seq)
     except asyncio.CancelledError:
         logger.info(
             "Client disconnected from %s stream for conversation %s; "
@@ -970,7 +1116,7 @@ async def _run_chairman_stream_worker(
     content_for_context: str,
     attachment: dict[str, Any] | None,
     is_first_message: bool,
-    event_queue: asyncio.Queue[dict[str, Any] | None],
+    event_queue: Any,
 ):
     """Run chairman-only generation and enqueue stream events."""
     # Initialize title_task before any operation that could raise
@@ -986,18 +1132,24 @@ async def _run_chairman_stream_worker(
             )
             title_task = asyncio.create_task(generate_conversation_title(title_seed))
 
-        # Build context messages from conversation history
-        conv = storage.get_conversation(conversation_id)
-        if conv is None:
-            raise ValueError("Conversation not found")
-        messages = await build_context_messages(
-            conv["messages"][:-1], content_for_context
-        )
-
         # Get conversation-specific config
         conv_config = storage.get_conversation_config(conversation_id)
         chairman_model = conv_config["chairman_model"]
         web_search_enabled = conv_config.get("web_search_enabled", False)
+
+        # Build context messages from conversation history
+        conv = storage.get_conversation(conversation_id)
+        if conv is None:
+            raise ValueError("Conversation not found")
+        max_context_tokens = compute_context_budget(
+            [chairman_model], catalog=get_cached_catalog()
+        )
+        messages = await build_context_messages(
+            conv["messages"][:-1],
+            content_for_context,
+            max_context_tokens=max_context_tokens,
+            summary_model=chairman_model,
+        )
 
         # Signal chairman mode to frontend
         await _emit_stream_event(event_queue, {"type": "chairman_start"})
@@ -1039,7 +1191,19 @@ async def _run_chairman_stream_worker(
             conversation_id, result, errors if errors else None
         )
 
+        if isinstance(event_queue, _RunEventSink):
+            event_queue.result = {
+                "mode": "chairman",
+                "stage3": result,
+                "errors": errors if errors else [],
+            }
         await _emit_stream_event(event_queue, {"type": "complete"})
+    except asyncio.CancelledError:
+        if title_task and not title_task.done():
+            title_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await title_task
+        raise
     except Exception as exc:
         # Cancel title task if running to prevent "Task was destroyed but it is pending" warnings
         if title_task and not title_task.done():
@@ -1067,7 +1231,7 @@ async def _run_council_stream_worker(
     content_for_context: str,
     attachment: dict[str, Any] | None,
     is_first_message: bool,
-    event_queue: asyncio.Queue[dict[str, Any] | None],
+    event_queue: Any,
     review_mode: str = "peer",
 ):
     """Run full council generation and enqueue stream events."""
@@ -1084,21 +1248,28 @@ async def _run_council_stream_worker(
             )
             title_task = asyncio.create_task(generate_conversation_title(title_seed))
 
-        # Build context messages from conversation history
-        # Re-fetch conversation to get the user message we just added
-        conv = storage.get_conversation(conversation_id)
-        if conv is None:
-            raise ValueError("Conversation not found")
-        messages = await build_context_messages(
-            conv["messages"][:-1],  # Exclude the user message we just added
-            content_for_context,
-        )
-
         # Get conversation-specific config
         conv_config = storage.get_conversation_config(conversation_id)
         council_models = conv_config["council_models"]
         chairman_model = conv_config["chairman_model"]
         web_search_enabled = conv_config.get("web_search_enabled", False)
+
+        # Build context messages from conversation history
+        # Re-fetch conversation to get the user message we just added
+        conv = storage.get_conversation(conversation_id)
+        if conv is None:
+            raise ValueError("Conversation not found")
+        max_context_tokens = compute_context_budget(
+            [*council_models, chairman_model],
+            catalog=get_cached_catalog(),
+            council_size=len(council_models),
+        )
+        messages = await build_context_messages(
+            conv["messages"][:-1],  # Exclude the user message we just added
+            content_for_context,
+            max_context_tokens=max_context_tokens,
+            summary_model=chairman_model,
+        )
 
         async def emit(event):
             await _emit_stream_event(event_queue, event)
@@ -1139,8 +1310,22 @@ async def _run_council_stream_worker(
                     {"type": "title_failed", "message": "Failed to generate title"},
                 )
 
+        if isinstance(event_queue, _RunEventSink):
+            event_queue.result = {
+                "mode": "council",
+                "stage1": stage1_results,
+                "stage2": stage2_results,
+                "stage3": stage3_result,
+                "metadata": metadata,
+            }
         # Send completion event
         await _emit_stream_event(event_queue, {"type": "complete"})
+    except asyncio.CancelledError:
+        if title_task and not title_task.done():
+            title_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await title_task
+        raise
     except Exception as exc:
         # Cancel title task if running to prevent "Task was destroyed but it is pending" warnings
         if title_task and not title_task.done():

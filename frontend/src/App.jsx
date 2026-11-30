@@ -395,6 +395,11 @@ function App() {
               // Title updated; conversations list will refresh on 'complete'
               break;
 
+            case 'run_started':
+            case 'stage3_delta':
+            case 'stage3_reset':
+              break;
+
             case 'complete':
               receivedTerminalEvent = true;
               loadConversations();
@@ -511,6 +516,18 @@ function App() {
             case 'title_complete':
               // Reload conversations to get updated title
               loadConversations();
+              break;
+
+            case 'run_started':
+            case 'stage1_model_complete':
+            case 'stage1_model_error':
+            case 'stage2_model_complete':
+            case 'stage2_model_error':
+            case 'rebuttal_start':
+            case 'rebuttal_complete':
+            case 'rebuttal_skipped':
+            case 'stage3_delta':
+            case 'stage3_reset':
               break;
 
             case 'complete':

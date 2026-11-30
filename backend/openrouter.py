@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
+import math
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,6 +77,8 @@ async def _query_model(
     max_tokens: int = 4096,
     response_format: dict | None = None,
     context_limit: int = 32000,
+    on_delta: Callable[[str], Awaitable[None]] | None = None,
+    on_reset: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any] | ModelQueryError:
     """
     Query a single model via OpenRouter API.
@@ -89,14 +93,18 @@ async def _query_model(
         messages: List of message dicts with 'role' and 'content'
         timeout: Total call deadline in seconds across all attempts
         stall_timeout: Per-attempt idle limit in seconds
+        on_delta: Optional async callback invoked with non-empty primary-choice
+            content chunks as they arrive
 
     Returns:
         Response dict with 'content' and optional 'reasoning_details',
         or ModelQueryError if the request failed
     """
     started = time.monotonic()
-    # Conservative UTF-8 byte estimate; never silently truncate task evidence.
-    estimated_tokens = sum(len(m["content"].encode("utf-8")) + 8 for m in messages)
+    # UTF-8-aware token estimate aligned with context budgeting.
+    estimated_tokens = sum(
+        max(1, math.ceil(len(m["content"].encode("utf-8")) / 3.5)) + 8 for m in messages
+    )
     if estimated_tokens + max_tokens > context_limit:
         return ModelQueryError(
             "context_limit", "Input exceeds the configured context budget.", model=model
@@ -126,7 +134,28 @@ async def _query_model(
         pool=stall,
     )
 
+    async def _safe_on_delta(chunk: str) -> None:
+        if on_delta is None:
+            return
+        try:
+            await on_delta(chunk)
+        except Exception:
+            logger.exception("[%s] on_delta callback failed", model)
+
+    async def _safe_on_reset() -> None:
+        if on_reset is None:
+            return
+        try:
+            await on_reset()
+        except Exception:
+            logger.exception("[%s] on_reset callback failed", model)
+
+    needs_reset = False
     for attempt in range(_MAX_ATTEMPTS):
+        emitted_delta = False
+        if needs_reset:
+            await _safe_on_reset()
+            needs_reset = False
         try:
             async with (
                 httpx.AsyncClient(timeout=request_timeout) as client,
@@ -237,8 +266,12 @@ async def _query_model(
                         if choice.get("index", 0) != 0:
                             continue
                         delta = choice.get("delta") or {}
-                        if delta.get("content"):
-                            content_parts.append(delta["content"])
+                        chunk_content = delta.get("content")
+                        if chunk_content:
+                            content_parts.append(chunk_content)
+                            if on_delta is not None:
+                                emitted_delta = True
+                                await _safe_on_delta(chunk_content)
                         if delta.get("reasoning"):
                             reasoning_parts.append(delta["reasoning"])
                         for detail in delta.get("reasoning_details") or []:
@@ -272,8 +305,12 @@ async def _query_model(
                         # Provider ignored streaming and returned a complete
                         # JSON completion; use its message as the payload.
                         message = parsed["choices"][0].get("message") or {}
-                        if message.get("content"):
-                            content_parts.append(message["content"])
+                        msg_content = message.get("content")
+                        if msg_content:
+                            content_parts.append(msg_content)
+                            if on_delta is not None and msg_content.strip():
+                                emitted_delta = True
+                                await _safe_on_delta(msg_content)
                         if message.get("reasoning"):
                             reasoning_parts.append(message["reasoning"])
                         for detail in message.get("reasoning_details") or []:
@@ -306,6 +343,7 @@ async def _query_model(
                             _MAX_ATTEMPTS,
                             wait,
                         )
+                        needs_reset = emitted_delta
                         await asyncio.sleep(wait)
                         continue
                     return ModelQueryError(
@@ -328,6 +366,7 @@ async def _query_model(
                             _MAX_ATTEMPTS,
                             wait,
                         )
+                        needs_reset = emitted_delta
                         await asyncio.sleep(wait)
                         continue
                     return ModelQueryError(
@@ -366,6 +405,7 @@ async def _query_model(
                     _MAX_ATTEMPTS,
                     wait,
                 )
+                needs_reset = emitted_delta
                 await asyncio.sleep(wait)
                 continue
             return ModelQueryError(
@@ -394,13 +434,23 @@ async def query_model(
     model: str,
     messages: list[dict[str, str]],
     timeout: float = OPENROUTER_CALL_TIMEOUT,
+    *,
+    on_delta: Callable[[str], Awaitable[None]] | None = None,
+    on_reset: Callable[[], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | ModelQueryError:
     """Bound all attempts and retry waits by one total call deadline."""
     started = time.monotonic()
     try:
         async with asyncio.timeout(timeout):
-            result = await _query_model(model, messages, timeout, **kwargs)
+            result = await _query_model(
+                model,
+                messages,
+                timeout,
+                on_delta=on_delta,
+                on_reset=on_reset,
+                **kwargs,
+            )
     except TimeoutError:
         result = ModelQueryError("timeout", "Model call deadline exceeded", model=model)
     if isinstance(result, ModelQueryError):

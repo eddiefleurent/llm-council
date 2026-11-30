@@ -53,7 +53,7 @@ async def test_council_json_run_persists_full_pipeline(harness):
 
     metadata = data["metadata"]
     assert metadata["status"] == "complete"
-    assert metadata["prompt_version"] == "evidence-v2"
+    assert metadata["prompt_version"] == "evidence-v3"
     assert metadata["review_mode"] == "peer"
     assert metadata["council_models"] == COUNCIL_MODELS
     assert metadata["chairman_model"] == CHAIRMAN_MODEL
@@ -68,7 +68,7 @@ async def test_council_json_run_persists_full_pipeline(harness):
     assistant = saved.json()["messages"][-1]
     assert assistant["role"] == "assistant"
     assert assistant["stage3"]["response"] == "Final council answer"
-    assert assistant["metadata"]["prompt_version"] == "evidence-v2"
+    assert assistant["metadata"]["prompt_version"] == "evidence-v3"
     assert assistant["stage2"] == data["stage2"]
     assert assistant["stage2"][0]["review"] == {
         "evaluation": "Response A gives the clearest supported answer.",
@@ -88,9 +88,14 @@ async def test_council_stream_emits_ordered_events_and_persists(harness):
     events = _sse_events(response.text)
     event_types = [event["type"] for event in events]
     assert event_types == [
+        "run_started",
         "stage1_start",
+        "stage1_model_complete",
+        "stage1_model_complete",
         "stage1_complete",
         "stage2_start",
+        "stage2_model_complete",
+        "stage2_model_complete",
         "stage2_complete",
         "stage3_start",
         "stage3_complete",
@@ -98,6 +103,14 @@ async def test_council_stream_emits_ordered_events_and_persists(harness):
         "complete",
     ]
     assert "error" not in event_types
+    assert events[0]["run_id"]
+
+    # Verify the run can also be fetched and replayed via /api/runs endpoints.
+    run_id = events[0]["run_id"]
+    run_resp = await harness.client.get(f"/api/runs/{run_id}")
+    assert run_resp.status_code == 200
+    assert run_resp.json()["status"] == "complete"
+    assert run_resp.json()["last_seq"] == len(events)
 
     stage2_complete = next(
         event for event in events if event["type"] == "stage2_complete"
@@ -211,7 +224,12 @@ async def test_attachment_context_reaches_council_stages(harness):
         call
         for call in harness.fake.calls
         if call["model"] in COUNCIL_MODELS
-        and not any(message["role"] == "system" for message in call["messages"])
+        and any(
+            message["role"] == "system"
+            and "Provide a direct, well-structured, evidence-grounded answer"
+            in message.get("content", "")
+            for message in call["messages"]
+        )
     ]
     assert stage1_calls
     assert any(
@@ -272,3 +290,28 @@ async def test_failed_stage3_resumes_without_duplicating_assistant_message(harne
     messages = after.json()["messages"]
     assert len(messages) == 2
     assert messages[-1]["stage3"]["response"] == "Final council answer"
+
+
+async def test_debate_mode_e2e_triggers_rebuttal_on_disagreement(harness):
+    async def disagreeing_stage2(model, prompt):
+        ranking = (
+            ["Response B", "Response A"]
+            if model == "test/model-b"
+            else ["Response A", "Response B"]
+        )
+        return json.dumps({"evaluation": f"{model} critique", "final_ranking": ranking})
+
+    harness.fake.stage2_handler = disagreeing_stage2
+    conversation_id = await _create_conversation(harness.client)
+
+    response = await harness.client.post(
+        f"/api/conversations/{conversation_id}/message/stream",
+        json={"content": "Debate topic", "review_mode": "debate"},
+    )
+    assert response.status_code == 200
+    events = _sse_events(response.text)
+    event_types = [e["type"] for e in events]
+    assert "rebuttal_start" in event_types
+    assert "rebuttal_complete" in event_types
+    rebuttal_complete = next(e for e in events if e["type"] == "rebuttal_complete")
+    assert len(rebuttal_complete["data"]) == 2
