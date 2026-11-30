@@ -10,6 +10,7 @@ from typing import Any
 from .config import (
     COUNCIL_DEADLINE_SECONDS,
     DEFAULT_CHAIRMAN_MODEL,
+    OPENROUTER_CALL_TIMEOUT,
     get_council_config,
     get_effective_models,
 )
@@ -149,6 +150,7 @@ async def stage2_collect_rankings(
     *,
     context: list[dict[str, str]] | None = None,
     catalog: dict[str, ModelInfo] | None = None,
+    review_timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
     """Collect readable evaluations and complete, required rankings."""
     models = _normalize_council_models(council_models)
@@ -173,47 +175,95 @@ async def stage2_collect_rankings(
     if catalog is None:
         catalog = await _get_model_catalog()
 
-    async def review(model):
+    label_set = set(labels)
+    retry_messages = [
+        *messages,
+        {
+            "role": "user",
+            "content": (
+                "Your previous response was not a single valid JSON object matching "
+                "the required schema. Return ONLY one JSON object with 'evaluation' "
+                "(nonblank string) and 'final_ranking' (every allowed label exactly "
+                "once), with no duplicate objects, placeholders, or extra text."
+            ),
+        },
+    ]
+
+    budget = OPENROUTER_CALL_TIMEOUT if review_timeout is None else review_timeout
+
+    async def review(model: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         info = catalog.get(model.removesuffix(":online"))
         supported = (
             info is not None and "structured_outputs" in info.supported_parameters
         )
-        return await query_model(
+        limit = await model_context_limit(model, catalog=catalog)
+        deadline = time.monotonic() + budget
+        response = await query_model(
             model,
             messages,
+            timeout=budget,
             max_tokens=4096,
             response_format=schema if supported else None,
-            context_limit=await model_context_limit(model, catalog=catalog),
+            context_limit=limit,
         )
-
-    responses = await asyncio.gather(*(review(m) for m in models))
-    results, errors = [], []
-    for model, response in zip(models, responses, strict=True):
         if isinstance(response, ModelQueryError):
-            errors.append(response.to_dict())
-            continue
-        try:
-            parsed = parse_review(response["content"], set(labels))
-            results.append(
-                {
-                    **response,
-                    "model": model,
-                    "ranking": response["content"],
-                    "parsed_ranking": parsed.final_ranking,
-                    "review": parsed.model_dump(),
-                }
-            )
-        except ValueError, TypeError, KeyError:
-            errors.append(
-                {
-                    "error_type": "parse_failure",
-                    "model": model,
-                    "message": "Invalid structured review",
-                    "raw_text": response.get("content"),
-                    "usage": response.get("usage", {}),
-                    "latency_seconds": response.get("latency_seconds"),
-                }
-            )
+            return None, response.to_dict()
+
+        for attempt_idx in range(2):
+            try:
+                parsed = parse_review(response["content"], label_set)
+                return (
+                    {
+                        **response,
+                        "model": model,
+                        "ranking": response["content"],
+                        "parsed_ranking": parsed.final_ranking,
+                        "review": parsed.model_dump(),
+                    },
+                    None,
+                )
+            except ValueError, TypeError, KeyError:
+                if attempt_idx == 1:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # Bounded single retry within the same reviewer time budget,
+                # dropping provider structured_outputs to avoid grammar bugs
+                # (e.g., concatenated placeholder objects on :online runs)
+                # while keeping local validation strict.
+                try:
+                    async with asyncio.timeout(remaining):
+                        retry_response = await query_model(
+                            model,
+                            retry_messages,
+                            timeout=remaining,
+                            max_tokens=4096,
+                            response_format=None,
+                            context_limit=limit,
+                        )
+                except TimeoutError:
+                    break
+                if isinstance(retry_response, ModelQueryError):
+                    break
+                response = retry_response
+
+        return None, {
+            "error_type": "parse_failure",
+            "model": model,
+            "message": "Invalid structured review",
+            "raw_text": response.get("content"),
+            "usage": response.get("usage", {}),
+            "latency_seconds": response.get("latency_seconds"),
+        }
+
+    outcomes = await asyncio.gather(*(review(m) for m in models))
+    results, errors = [], []
+    for result, error in outcomes:
+        if result is not None:
+            results.append(result)
+        elif error is not None:
+            errors.append(error)
     return results, mapping, errors
 
 
