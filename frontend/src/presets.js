@@ -14,7 +14,7 @@
  * which always redirects to the newest model in the family, so those
  * presets never need version bumps.
  *
- * All model IDs were validated against the OpenRouter API on 2026-11-13.
+ * All model IDs were listed in the OpenRouter catalog on 2026-11-30.
  */
 export const MODEL_PRESETS = [
   {
@@ -24,12 +24,13 @@ export const MODEL_PRESETS = [
     icon: '⭐',
     council_models: [
       '~anthropic/claude-opus-latest',
+      '~anthropic/claude-fable-latest',
       '~openai/gpt-astra-latest',
-      'google/gemini-4-argon',
+      'google/gemini-4-neon',
       'google/gemini-4-carbon',
       '~x-ai/grok-latest',
     ],
-    chairman_model: '~anthropic/claude-opus-latest',
+    chairman_model: 'google/gemini-4-neon',
   },
   {
     id: 'balanced',
@@ -43,7 +44,7 @@ export const MODEL_PRESETS = [
       '~x-ai/grok-latest',
       '~moonshotai/kimi-latest',
     ],
-    chairman_model: 'google/gemini-4-argon',
+    chairman_model: 'google/gemini-4-neon',
   },
   {
     id: 'budget',
