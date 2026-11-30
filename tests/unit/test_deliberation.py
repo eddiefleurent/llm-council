@@ -175,8 +175,10 @@ async def test_invalid_ranking_is_reported_without_losing_other_reviewers(monkey
 
     monkeypatch.setattr(council, "get_available_models", catalog)
 
+    calls = []
+
     async def query(model, messages, **kwargs):
-        assert kwargs["response_format"] == review_schema(["Response A", "Response B"])
+        calls.append((model, kwargs["response_format"]))
         ranking = (
             ["Response B", "Response A"] if model == "a:online" else ["Response A"]
         )
@@ -194,6 +196,10 @@ async def test_invalid_ranking_is_reported_without_losing_other_reviewers(monkey
     reviews, labels, errors = await council.stage2_collect_rankings(
         "Compare", candidates, ["a:online", "a"]
     )
+    expected_schema = review_schema(["Response A", "Response B"])
+    assert ("a:online", expected_schema) in calls
+    # Failed reviewer gets one initial structured attempt + one bounded retry without response_format.
+    assert [fmt for m, fmt in calls if m == "a"] == [expected_schema, None]
     assert [review["model"] for review in reviews] == ["a:online"]
     assert errors[0]["model"] == "a"
     assert errors[0]["error_type"] == "parse_failure"
@@ -202,6 +208,135 @@ async def test_invalid_ranking_is_reported_without_losing_other_reviewers(monkey
         {"model": "b", "average_rank": 1.0, "rankings_count": 1},
         {"model": "a", "average_rank": 2.0, "rankings_count": 1},
     ]
+
+
+# Regression sample from Nov. 17 run (f1f6260a-e3f6-4dd4-aa71-321b79b77224):
+# provider emitted two schema-valid placeholder objects before the actual review.
+CONCATENATED_PLACEHOLDER_REVIEW = (
+    '{"evaluation":"placeholder","final_ranking":["Response A","Response B","Response C"]}'
+    '{"evaluation":"placeholder","final_ranking":["Response A","Response B","Response C"]}'
+    '{"evaluation":"[actual review text]","final_ranking":["Response C","Response B","Response A"]}'
+)
+
+
+def test_review_rejects_concatenated_placeholder_objects():
+    with pytest.raises(ValueError):
+        parse_review(
+            CONCATENATED_PLACEHOLDER_REVIEW,
+            {"Response A", "Response B", "Response C"},
+        )
+
+
+async def test_stage2_retries_once_on_concatenated_placeholder_review_and_succeeds(
+    monkeypatch,
+):
+    async def catalog():
+        info = SimpleNamespace(
+            context_length=100000, supported_parameters=["structured_outputs"]
+        )
+        return SimpleNamespace(models_by_id={"x-ai/grok-latest": info})
+
+    monkeypatch.setattr(council, "get_available_models", catalog)
+
+    calls = []
+
+    async def query(model, messages, **kwargs):
+        calls.append((model, messages, kwargs["response_format"]))
+        if len(calls) == 1:
+            return {
+                "content": CONCATENATED_PLACEHOLDER_REVIEW,
+                "latency_seconds": 169.902,
+            }
+        return {
+            "content": json.dumps(
+                {
+                    "evaluation": "[actual review text]",
+                    "final_ranking": ["Response C", "Response B", "Response A"],
+                }
+            ),
+            "latency_seconds": 4.2,
+        }
+
+    monkeypatch.setattr(council, "query_model", query)
+    candidates = [
+        {"model": "m1", "response": "A"},
+        {"model": "m2", "response": "B"},
+        {"model": "m3", "response": "C"},
+    ]
+    reviews, _labels, errors = await council.stage2_collect_rankings(
+        "Compare", candidates, ["x-ai/grok-latest:online"]
+    )
+    assert not errors
+    assert len(calls) == 2
+    assert calls[0][2] == review_schema(["Response A", "Response B", "Response C"])
+    assert calls[1][2] is None
+    assert "single valid JSON object" in calls[1][1][-1]["content"]
+    assert len(reviews) == 1
+    assert reviews[0]["parsed_ranking"] == ["Response C", "Response B", "Response A"]
+    assert reviews[0]["review"]["evaluation"] == "[actual review text]"
+
+
+@pytest.mark.parametrize("retry_fails_with_error", [False, True])
+async def test_stage2_concatenated_review_preserves_other_reviewers_on_retry_failure(
+    monkeypatch, retry_fails_with_error
+):
+    async def catalog():
+        info = SimpleNamespace(
+            context_length=100000, supported_parameters=["structured_outputs"]
+        )
+        return SimpleNamespace(
+            models_by_id={
+                "x-ai/grok-latest": info,
+                "openai/gpt": info,
+                "anthropic/claude": info,
+            }
+        )
+
+    monkeypatch.setattr(council, "get_available_models", catalog)
+
+    grok_calls = []
+
+    async def query(model, messages, **kwargs):
+        if model == "x-ai/grok-latest:online":
+            grok_calls.append(kwargs["response_format"])
+            if len(grok_calls) == 2 and retry_fails_with_error:
+                return ModelQueryError(
+                    "timeout", "Model call deadline exceeded", model=model
+                )
+            return {
+                "content": CONCATENATED_PLACEHOLDER_REVIEW,
+                "latency_seconds": 169.902,
+            }
+        return {
+            "content": json.dumps(
+                {
+                    "evaluation": "Response C is strongest.",
+                    "final_ranking": ["Response C", "Response B", "Response A"],
+                }
+            )
+        }
+
+    monkeypatch.setattr(council, "query_model", query)
+    candidates = [
+        {"model": "m1", "response": "A"},
+        {"model": "m2", "response": "B"},
+        {"model": "m3", "response": "C"},
+    ]
+    reviews, _labels, errors = await council.stage2_collect_rankings(
+        "Compare",
+        candidates,
+        ["x-ai/grok-latest:online", "openai/gpt", "anthropic/claude"],
+    )
+    assert grok_calls == [
+        review_schema(["Response A", "Response B", "Response C"]),
+        None,
+    ]
+    assert [r["model"] for r in reviews] == ["openai/gpt", "anthropic/claude"]
+    assert len(errors) == 1
+    assert errors[0]["model"] == "x-ai/grok-latest:online"
+    assert errors[0]["error_type"] == "parse_failure"
+    assert errors[0]["message"] == "Invalid structured review"
+    assert errors[0]["raw_text"] == CONCATENATED_PLACEHOLDER_REVIEW
 
 
 async def test_failed_synthesis_resume_reuses_completed_stages(

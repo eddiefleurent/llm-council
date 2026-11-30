@@ -234,6 +234,8 @@ async def _query_model(
                     if chunk.get("usage"):
                         usage.update(chunk["usage"])
                     for choice in chunk.get("choices") or []:
+                        if choice.get("index", 0) != 0:
+                            continue
                         delta = choice.get("delta") or {}
                         if delta.get("content"):
                             content_parts.append(delta["content"])

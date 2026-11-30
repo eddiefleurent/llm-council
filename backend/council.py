@@ -173,47 +173,82 @@ async def stage2_collect_rankings(
     if catalog is None:
         catalog = await _get_model_catalog()
 
-    async def review(model):
+    label_set = set(labels)
+    retry_messages = [
+        *messages,
+        {
+            "role": "user",
+            "content": (
+                "Your previous response was not a single valid JSON object matching "
+                "the required schema. Return ONLY one JSON object with 'evaluation' "
+                "(nonblank string) and 'final_ranking' (every allowed label exactly "
+                "once), with no duplicate objects, placeholders, or extra text."
+            ),
+        },
+    ]
+
+    async def review(model: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         info = catalog.get(model.removesuffix(":online"))
         supported = (
             info is not None and "structured_outputs" in info.supported_parameters
         )
-        return await query_model(
+        limit = await model_context_limit(model, catalog=catalog)
+        response = await query_model(
             model,
             messages,
             max_tokens=4096,
             response_format=schema if supported else None,
-            context_limit=await model_context_limit(model, catalog=catalog),
+            context_limit=limit,
         )
-
-    responses = await asyncio.gather(*(review(m) for m in models))
-    results, errors = [], []
-    for model, response in zip(models, responses, strict=True):
         if isinstance(response, ModelQueryError):
-            errors.append(response.to_dict())
-            continue
-        try:
-            parsed = parse_review(response["content"], set(labels))
-            results.append(
-                {
-                    **response,
-                    "model": model,
-                    "ranking": response["content"],
-                    "parsed_ranking": parsed.final_ranking,
-                    "review": parsed.model_dump(),
-                }
-            )
-        except ValueError, TypeError, KeyError:
-            errors.append(
-                {
-                    "error_type": "parse_failure",
-                    "model": model,
-                    "message": "Invalid structured review",
-                    "raw_text": response.get("content"),
-                    "usage": response.get("usage", {}),
-                    "latency_seconds": response.get("latency_seconds"),
-                }
-            )
+            return None, response.to_dict()
+
+        for attempt_idx in range(2):
+            try:
+                parsed = parse_review(response["content"], label_set)
+                return (
+                    {
+                        **response,
+                        "model": model,
+                        "ranking": response["content"],
+                        "parsed_ranking": parsed.final_ranking,
+                        "review": parsed.model_dump(),
+                    },
+                    None,
+                )
+            except ValueError, TypeError, KeyError:
+                if attempt_idx == 1:
+                    break
+                # Bounded single retry without provider structured_outputs to avoid
+                # provider grammar bugs (e.g., concatenated placeholder objects on
+                # :online/multi-step runs) while keeping local validation strict.
+                retry_response = await query_model(
+                    model,
+                    retry_messages,
+                    max_tokens=4096,
+                    response_format=None,
+                    context_limit=limit,
+                )
+                if isinstance(retry_response, ModelQueryError):
+                    break
+                response = retry_response
+
+        return None, {
+            "error_type": "parse_failure",
+            "model": model,
+            "message": "Invalid structured review",
+            "raw_text": response.get("content"),
+            "usage": response.get("usage", {}),
+            "latency_seconds": response.get("latency_seconds"),
+        }
+
+    outcomes = await asyncio.gather(*(review(m) for m in models))
+    results, errors = [], []
+    for result, error in outcomes:
+        if result is not None:
+            results.append(result)
+        elif error is not None:
+            errors.append(error)
     return results, mapping, errors
 
 
