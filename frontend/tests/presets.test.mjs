@@ -58,6 +58,7 @@ test('balanced, budget, and speed presets use role-aligned current models', () =
   assert.ok(speed, 'expected speed preset to exist');
   assert.ok(balanced.council_models.includes('~openai/gpt-sol-latest'));
   assert.ok(!balanced.council_models.includes('openai/gpt-6.1-terra'));
+  assert.equal(balanced.chairman_model, 'google/gemini-4-neon');
   assert.ok(budget.council_models.includes('nvidia/nemotron-3.5-super-vl'));
   assert.ok(!budget.council_models.includes('nvidia/nemotron-3-ultra-550b-a55b'));
   assert.ok(largeCouncil.council_models.includes('nvidia/nemotron-3-ultra-550b-a55b'));
@@ -70,6 +71,16 @@ test('balanced, budget, and speed presets use role-aligned current models', () =
     assert.ok(preset.council_models.includes('~anthropic/claude-haiku-latest'));
     assert.ok(!preset.council_models.includes('anthropic/claude-haiku-4.5'));
   }
+});
+
+test('flagship includes Neon and Fable and uses Neon as chairman', () => {
+  const flagship = MODEL_PRESETS.find((preset) => preset.id === 'flagship');
+
+  assert.ok(flagship, 'expected flagship preset to exist');
+  assert.equal(flagship.chairman_model, 'google/gemini-4-neon');
+  assert.ok(flagship.council_models.includes('google/gemini-4-neon'));
+  assert.ok(flagship.council_models.includes('~anthropic/claude-fable-latest'));
+  assert.ok(!flagship.council_models.includes('google/gemini-4-argon'));
 });
 
 test('flagship preset does not include deepseek', () => {
