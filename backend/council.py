@@ -10,6 +10,7 @@ from typing import Any
 from .config import (
     COUNCIL_DEADLINE_SECONDS,
     DEFAULT_CHAIRMAN_MODEL,
+    OPENROUTER_CALL_TIMEOUT,
     get_council_config,
     get_effective_models,
 )
@@ -149,6 +150,7 @@ async def stage2_collect_rankings(
     *,
     context: list[dict[str, str]] | None = None,
     catalog: dict[str, ModelInfo] | None = None,
+    review_timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
     """Collect readable evaluations and complete, required rankings."""
     models = _normalize_council_models(council_models)
@@ -187,15 +189,19 @@ async def stage2_collect_rankings(
         },
     ]
 
+    budget = OPENROUTER_CALL_TIMEOUT if review_timeout is None else review_timeout
+
     async def review(model: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         info = catalog.get(model.removesuffix(":online"))
         supported = (
             info is not None and "structured_outputs" in info.supported_parameters
         )
         limit = await model_context_limit(model, catalog=catalog)
+        deadline = time.monotonic() + budget
         response = await query_model(
             model,
             messages,
+            timeout=budget,
             max_tokens=4096,
             response_format=schema if supported else None,
             context_limit=limit,
@@ -219,16 +225,25 @@ async def stage2_collect_rankings(
             except ValueError, TypeError, KeyError:
                 if attempt_idx == 1:
                     break
-                # Bounded single retry without provider structured_outputs to avoid
-                # provider grammar bugs (e.g., concatenated placeholder objects on
-                # :online/multi-step runs) while keeping local validation strict.
-                retry_response = await query_model(
-                    model,
-                    retry_messages,
-                    max_tokens=4096,
-                    response_format=None,
-                    context_limit=limit,
-                )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # Bounded single retry within the same reviewer time budget,
+                # dropping provider structured_outputs to avoid grammar bugs
+                # (e.g., concatenated placeholder objects on :online runs)
+                # while keeping local validation strict.
+                try:
+                    async with asyncio.timeout(remaining):
+                        retry_response = await query_model(
+                            model,
+                            retry_messages,
+                            timeout=remaining,
+                            max_tokens=4096,
+                            response_format=None,
+                            context_limit=limit,
+                        )
+                except TimeoutError:
+                    break
                 if isinstance(retry_response, ModelQueryError):
                     break
                 response = retry_response

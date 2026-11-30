@@ -339,6 +339,89 @@ async def test_stage2_concatenated_review_preserves_other_reviewers_on_retry_fai
     assert errors[0]["raw_text"] == CONCATENATED_PLACEHOLDER_REVIEW
 
 
+async def test_stage2_skips_retry_when_reviewer_budget_exhausted(
+    monkeypatch, fake_models
+):
+    calls = []
+
+    async def query(model, messages, **kwargs):
+        calls.append(kwargs["timeout"])
+        await asyncio.sleep(0.03)
+        return {"content": CONCATENATED_PLACEHOLDER_REVIEW}
+
+    monkeypatch.setattr(council, "query_model", query)
+    candidates = [
+        {"model": "m1", "response": "A"},
+        {"model": "m2", "response": "B"},
+        {"model": "m3", "response": "C"},
+    ]
+    reviews, _labels, errors = await council.stage2_collect_rankings(
+        "Compare", candidates, ["a"], review_timeout=0.02
+    )
+    assert calls == [0.02]
+    assert reviews == []
+    assert len(errors) == 1
+    assert errors[0]["error_type"] == "parse_failure"
+    assert errors[0]["raw_text"] == CONCATENATED_PLACEHOLDER_REVIEW
+
+
+async def test_run_full_council_slow_review_retry_does_not_starve_synthesis(
+    monkeypatch, fake_models
+):
+    monkeypatch.setattr(council, "OPENROUTER_CALL_TIMEOUT", 0.06)
+    review_timeouts = []
+
+    async def query(model, messages, **kwargs):
+        system = messages[0]["content"]
+        if system == council.REVIEW_POLICY:
+            if model == "a":
+                review_timeouts.append(kwargs["timeout"])
+                if len(review_timeouts) == 1:
+                    await asyncio.sleep(0.03)
+                    return {"content": CONCATENATED_PLACEHOLDER_REVIEW}
+                # Slow retry would exceed both the remaining reviewer budget
+                # and the full council deadline if not bounded to remaining time.
+                await asyncio.sleep(0.25)
+                return {
+                    "content": json.dumps(
+                        {
+                            "evaluation": "Too late.",
+                            "final_ranking": ["Response A", "Response B"],
+                        }
+                    )
+                }
+            return {
+                "content": json.dumps(
+                    {
+                        "evaluation": "Response B is better.",
+                        "final_ranking": ["Response B", "Response A"],
+                    }
+                )
+            }
+        if system == council.SYNTHESIS_POLICY:
+            await asyncio.sleep(0.03)
+            return {"content": "synthesized final answer"}
+        return {"content": f"answer from {model}"}
+
+    monkeypatch.setattr(council, "query_model", query)
+    result = await council.run_full_council(
+        [{"role": "user", "content": "Compare"}],
+        ["a", "b"],
+        "b",
+        False,
+        deadline_seconds=0.18,
+    )
+    assert len(review_timeouts) == 2
+    assert review_timeouts[0] == 0.06
+    assert 0 < review_timeouts[1] < 0.06
+    assert [r["model"] for r in result[1]] == ["b"]
+    assert result[2]["response"] == "synthesized final answer"
+    assert result[3]["status"] == "complete"
+    assert result[3]["errors"]["stage2"][0]["model"] == "a"
+    assert result[3]["errors"]["stage2"][0]["error_type"] == "parse_failure"
+    assert result[3]["errors"]["stage3"] == []
+
+
 async def test_failed_synthesis_resume_reuses_completed_stages(
     monkeypatch, fake_models
 ):
