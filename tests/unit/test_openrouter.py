@@ -122,6 +122,41 @@ async def test_stream_skips_keepalives_and_malformed_frames(monkeypatch):
     assert result["content"] == "ok"
 
 
+async def test_stream_ignores_secondary_choice_indices(monkeypatch):
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(
+        lambda request: _sse_response(
+            {
+                "choices": [
+                    {"index": 0, "delta": {"content": "primary"}},
+                    {"index": 1, "delta": {"content": "secondary"}},
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": " answer"},
+                        "finish_reason": "stop",
+                    },
+                    {
+                        "index": 1,
+                        "delta": {"content": " ignored"},
+                        "finish_reason": "stop",
+                    },
+                ]
+            },
+        )
+    )
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    )
+    result = await openrouter.query_model("model", [{"role": "user", "content": "q"}])
+    assert result["content"] == "primary answer"
+
+
 async def test_reasoning_details_merged_across_deltas(monkeypatch):
     real_client = httpx.AsyncClient
     transport = httpx.MockTransport(

@@ -102,7 +102,7 @@ docker run -d \
 
 6. Access at `http://your-unraid-ip:5173`
 
-For Unraid-specific details, see [unraid/README.md](../unraid/README.md).
+For Unraid-specific details, see [unraid.md](unraid.md).
 
 ## Troubleshooting
 

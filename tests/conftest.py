@@ -12,7 +12,7 @@ def _ensure_test_openrouter_key():
     if os.getenv("OPENROUTER_API_KEY"):
         return
 
-    env_path = Path(__file__).resolve().parent / ".env"
+    env_path = Path(__file__).resolve().parents[1] / ".env"
     file_key = (
         dotenv_values(env_path).get("OPENROUTER_API_KEY") if env_path.exists() else None
     )

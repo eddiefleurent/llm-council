@@ -19,7 +19,7 @@ On first load the UI asks for the API token. Set **API Token** to a password you
 
 ## Or Use Docker Compose
 
-See the main [deployment guide](../deploy/README.md) for docker-compose instructions that work on any system including Unraid.
+See the main [deployment guide](deployment.md) for docker-compose instructions that work on any system including Unraid.
 
 ## Configuration
 
