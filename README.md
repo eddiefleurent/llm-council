@@ -2,7 +2,7 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/eddiefleurent/llm-council)
 
-![LLM Council](header.jpg)
+![LLM Council](docs/images/header.jpg)
 
 A local web app that queries multiple LLMs through [OpenRouter](https://openrouter.ai/), has them anonymously review and rank each other's responses, and tasks a Chairman model with synthesizing the final answer.
 
@@ -88,7 +88,7 @@ docker run -d \
 | `LLM_COUNCIL_CORS_ORIGINS` | No | Comma-separated browser origins (default: `http://localhost:5173,http://127.0.0.1:5173`) |
 | `LLM_COUNCIL_HOST` | No | Backend bind address when running locally (default: `127.0.0.1`) |
 
-For Unraid installation, see [unraid/README.md](unraid/README.md). For reverse proxies, updates, and troubleshooting, see [deploy/README.md](deploy/README.md).
+For Unraid installation, see [docs/unraid.md](docs/unraid.md). For reverse proxies, updates, and troubleshooting, see [docs/deployment.md](docs/deployment.md).
 
 ## Security & Network Access
 
@@ -99,7 +99,7 @@ LLM Council is built for local self-hosting, not direct exposure to the public i
 - **CORS allowlist**: Only origins in `LLM_COUNCIL_CORS_ORIGINS` may call the API from a browser.
 - **LAN access (opt-in)**: Remove the `127.0.0.1:` prefixes in `docker-compose.yml` (or `docker run -p 5173:5173 -p 8001:8001`) and set `LLM_COUNCIL_CORS_ORIGINS` to your LAN UI URL (e.g. `http://192.168.1.50:5173`).
 
-Review [SECURITY_MODEL.md](SECURITY_MODEL.md) before enabling network access.
+Review [docs/security.md](docs/security.md) before enabling network access.
 
 ## Local Development
 
@@ -156,9 +156,9 @@ Live OpenRouter evaluation checks are opt-in and spend credits; see [docs/delibe
 
 - [docs/deliberation.md](docs/deliberation.md) — Stage 2/3 prompting, structured review validation, and evaluation checks
 - [docs/state-machines.md](docs/state-machines.md) — Backend and streaming state machines
-- [SECURITY_MODEL.md](SECURITY_MODEL.md) — Threat model and network hardening guidance
-- [deploy/README.md](deploy/README.md) — Docker deployment, updates, and troubleshooting
-- [unraid/README.md](unraid/README.md) — Unraid template and Compose setup
+- [docs/security.md](docs/security.md) — Threat model and network hardening guidance
+- [docs/deployment.md](docs/deployment.md) — Docker deployment, updates, and troubleshooting
+- [docs/unraid.md](docs/unraid.md) — Unraid template and Compose setup
 
 ## License
 

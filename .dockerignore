@@ -25,7 +25,6 @@ frontend/dist
 
 # Tests
 tests/
-pytest.ini
 .pytest_cache
 
 # Documentation

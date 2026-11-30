@@ -95,14 +95,7 @@ run-frontend:
 	cd frontend && pnpm run dev
 
 run:
-	@echo "Starting both backend and frontend..."
-	@echo "Backend: http://localhost:8001"
-	@echo "Frontend: http://localhost:5173"
-	@echo "Press Ctrl+C to stop both servers"
-	@trap 'kill 0' SIGINT; \
-	(uv run python -m backend.main) & \
-	(cd frontend && pnpm run dev) & \
-	wait
+	./start.sh
 
 # Cleanup
 clean:
