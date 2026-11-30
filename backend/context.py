@@ -156,9 +156,8 @@ def compute_context_budget(
         else 0
     )
     available = min_ctx - reserved_tokens - council_reserve
-    if available < 4096:
-        fallback = min_ctx // (council_size + 1) if council_size > 1 else min_ctx // 2
-        available = max(2048, fallback)
+    fallback = min_ctx // (council_size + 1) if council_size > 1 else min_ctx // 2
+    available = max(2048, available, fallback)
     return min(max_budget, available)
 
 

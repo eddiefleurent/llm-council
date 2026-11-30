@@ -90,6 +90,27 @@ async def test_stream_events_replays_completed_run_and_closes(isolated_manager):
     assert tail == [(s2, {"type": "b"})]
 
 
+async def test_terminal_event_and_run_status_are_persisted_together(isolated_manager):
+    run_id = isolated_manager.create_run("conv-terminal", "council", "peer")
+    isolated_manager.publish_event(run_id, {"type": "stage3_complete"})
+
+    isolated_manager.complete_run(
+        run_id,
+        "complete",
+        result={"response": "finished"},
+        terminal_event={"type": "complete"},
+    )
+
+    run = isolated_manager.get_run(run_id)
+    assert run is not None
+    assert run["status"] == "complete"
+    assert run["result"] == {"response": "finished"}
+    assert run["last_seq"] == 2
+    events = [item async for item in isolated_manager.stream_events(run_id)]
+    assert events[-1] == (2, {"type": "complete"})
+    assert isolated_manager.fail_stale_running_runs() == 0
+
+
 def test_singleton_reset_isolates_db_by_data_dir(monkeypatch, tmp_path):
     dir_a = tmp_path / "a"
     dir_b = tmp_path / "b"

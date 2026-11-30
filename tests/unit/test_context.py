@@ -193,6 +193,21 @@ def test_compute_context_budget_reserves_for_council_amplification():
     assert small_budget == 64_000 // 5
 
 
+def test_compute_context_budget_does_not_shrink_as_model_window_grows():
+    windows = [65_535, 65_536, 65_537, 70_000, 76_800, 76_801]
+    budgets = [
+        compute_context_budget(
+            ["model"],
+            {"model": SimpleNamespace(context_length=window)},
+            council_size=4,
+        )
+        for window in windows
+    ]
+
+    assert budgets == sorted(budgets)
+    assert budgets[0] == budgets[1]
+
+
 @pytest.mark.asyncio
 async def test_summarize_older_messages_bounds_concurrency_to_three(monkeypatch):
     import asyncio

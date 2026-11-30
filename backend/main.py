@@ -1000,9 +1000,13 @@ class _RunEventSink:
 
         event_type = event.get("type")
         if event_type == "complete":
-            run_manager.publish_event(self.run_id, event)
             if not self.completed:
-                run_manager.complete_run(self.run_id, "complete", result=self.result)
+                run_manager.complete_run(
+                    self.run_id,
+                    "complete",
+                    result=self.result,
+                    terminal_event=event,
+                )
                 self.completed = True
             return
 

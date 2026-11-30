@@ -251,8 +251,9 @@ class RunManager:
         status: str,
         result: dict[str, Any] | None = None,
         error: str | None = None,
+        terminal_event: dict[str, Any] | None = None,
     ) -> None:
-        """Mark a run terminal and signal live subscribers to close after draining."""
+        """Atomically persist terminal state and event, then close subscribers."""
         if status not in _TERMINAL_STATUSES:
             raise ValueError(f"Invalid terminal run status: {status}")
         now = _utc_now()
@@ -269,9 +270,30 @@ class RunManager:
                 """,
                 (status, now, error, result_json, run_id),
             )
+            event_seq: int | None = None
+            if terminal_event is not None:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        str(terminal_event.get("type", "message")),
+                        json.dumps(terminal_event, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                event_seq = int(cursor.lastrowid or 0)
             conn.commit()
             subs = self._subscribers.pop(run_id, [])
             for sub_loop, queue in subs:
+                if terminal_event is not None and event_seq is not None:
+                    _enqueue(
+                        sub_loop,
+                        queue,
+                        (event_seq, copy.deepcopy(terminal_event)),
+                    )
                 _enqueue(sub_loop, queue, None)
 
     def _row_to_run_dict(
