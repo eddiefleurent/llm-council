@@ -474,12 +474,26 @@ async def delete_conversations(confirm: bool = False):
             return {"status": "ok"}
         for conversation_id in deleted_ids:
             run_manager.delete_runs_for_conversation(conversation_id)
+        failed_conversations = []
+        for failure in failures:
+            logger.warning(
+                "Failed to delete conversation file %s: %s",
+                failure["filename"],
+                failure["error"],
+            )
+            failed_conversations.append(
+                {
+                    "conversation_id": failure["conversation_id"],
+                    "filename": failure["filename"],
+                    "error": "Unable to delete conversation file",
+                }
+            )
     return JSONResponse(
         status_code=207,
         content={
             "status": "partial",
             "deleted_conversation_ids": deleted_ids,
-            "failed_conversations": failures,
+            "failed_conversations": failed_conversations,
         },
     )
 

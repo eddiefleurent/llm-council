@@ -165,7 +165,7 @@ async def test_bulk_delete_preserves_runs_for_conversations_that_remain(
             {
                 "conversation_id": "conv-delete-failure",
                 "filename": "conv-delete-failure.json",
-                "error": "file is locked",
+                "error": "Unable to delete conversation file",
             }
         ],
     }
