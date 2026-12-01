@@ -5,7 +5,12 @@ import asyncio
 import pytest
 
 from backend import storage
-from backend.engine.runs import RunManager, reset_run_manager, run_manager
+from backend.engine.runs import (
+    _MAX_SUBSCRIBER_QUEUE_SIZE,
+    RunManager,
+    reset_run_manager,
+    run_manager,
+)
 
 
 @pytest.fixture
@@ -201,6 +206,35 @@ async def test_slow_subscriber_overflow_drops_subscriber_cleanly(isolated_manage
     assert isolated_manager._subscribers == {}
     rest = [x async for x in gen]
     assert rest == []
+    assert isolated_manager._subscribers == {}
+
+
+async def test_full_subscriber_queue_keeps_events_when_stream_closes(
+    isolated_manager,
+):
+    run_id = isolated_manager.create_run("conv-terminal-queue", "council", "peer")
+    gen = isolated_manager.stream_events(run_id, after_seq=0)
+    first_task = asyncio.create_task(anext(gen))
+    await asyncio.sleep(0.01)
+
+    first_seq = isolated_manager.publish_event(run_id, {"type": "queued", "i": 0})
+    first_item = await asyncio.wait_for(first_task, timeout=1.0)
+    assert first_item == (first_seq, {"type": "queued", "i": 0})
+
+    for index in range(1, _MAX_SUBSCRIBER_QUEUE_SIZE):
+        isolated_manager.publish_event(run_id, {"type": "queued", "i": index})
+    isolated_manager.complete_run(
+        run_id,
+        "complete",
+        terminal_event={"type": "complete", "i": _MAX_SUBSCRIBER_QUEUE_SIZE},
+    )
+
+    remaining = [item async for item in gen]
+    received = [first_item, *remaining]
+    assert [payload["i"] for _, payload in received] == list(
+        range(_MAX_SUBSCRIBER_QUEUE_SIZE + 1)
+    )
+    assert received[-1][1]["type"] == "complete"
     assert isolated_manager._subscribers == {}
 
 

@@ -43,9 +43,16 @@ def _deliver_to_subscriber(
 ) -> bool:
     """Enqueue an item for a subscriber; clear and close on overflow."""
     if item is None:
-        if queue.full():
-            with suppress(asyncio.QueueEmpty):
+        # Closing must not evict an unread event if a queue has no free slot.
+        with suppress(asyncio.QueueFull):
+            queue.put_nowait(None)
+        return False
+    if queue.qsize() >= _MAX_SUBSCRIBER_QUEUE_SIZE:
+        while True:
+            try:
                 queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         with suppress(asyncio.QueueFull):
             queue.put_nowait(None)
         return False
@@ -394,7 +401,8 @@ class RunManager:
                 (int(row["seq"]), json.loads(row["payload_json"])) for row in rows
             ]
             if run_row["status"] not in _TERMINAL_STATUSES:
-                queue = asyncio.Queue(maxsize=_MAX_SUBSCRIBER_QUEUE_SIZE)
+                # Keep one slot beyond the event limit for the close marker.
+                queue = asyncio.Queue(maxsize=_MAX_SUBSCRIBER_QUEUE_SIZE + 1)
                 subscription = (loop, queue)
                 self._subscribers[run_id].append(subscription)
 

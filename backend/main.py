@@ -12,7 +12,7 @@ from typing import Any, Literal
 from anyio import to_thread
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
 from . import storage
@@ -468,9 +468,20 @@ async def delete_conversations(confirm: bool = False):
                 status_code=409,
                 detail="Cannot delete conversations while responses are in progress.",
             )
-        storage.delete_all_conversations()
-        run_manager.delete_all_runs()
-    return {"status": "ok"}
+        deleted_ids, failures = storage.delete_all_conversations()
+        if not failures:
+            run_manager.delete_all_runs()
+            return {"status": "ok"}
+        for conversation_id in deleted_ids:
+            run_manager.delete_runs_for_conversation(conversation_id)
+    return JSONResponse(
+        status_code=207,
+        content={
+            "status": "partial",
+            "deleted_conversation_ids": deleted_ids,
+            "failed_conversations": failures,
+        },
+    )
 
 
 @app.delete("/api/conversations/{conversation_id}")
@@ -1051,8 +1062,14 @@ def _attach_active_generation_cleanup(
             error_msg = (
                 "Generation cancelled" if task.cancelled() else "Generation failed"
             )
-            run_manager.complete_run(run_sink.run_id, "failed", error=error_msg)
-            run_sink.completed = True
+            try:
+                run_manager.complete_run(run_sink.run_id, "failed", error=error_msg)
+            except Exception:
+                logger.exception(
+                    "Failed to persist terminal state for run %s", run_sink.run_id
+                )
+            else:
+                run_sink.completed = True
 
         async def _cleanup():
             async with generations_lock:

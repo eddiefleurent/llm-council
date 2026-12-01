@@ -18,6 +18,7 @@ DEFAULT_CONTEXT_BUDGET = 48_000
 MAX_CONTEXT_BUDGET = 128_000
 RESERVED_OUTPUT_AND_FRAMING_TOKENS = 16_384
 STAGE1_CANDIDATE_TOKENS = 8_192
+STAGE2_REVIEW_TOKENS = 8_192
 STAGE3_SYNTHESIS_TOKENS = 12_288
 MAX_SUMMARY_CONCURRENCY = 3
 
@@ -151,7 +152,8 @@ def compute_context_budget(
         return default_budget
     min_ctx = min(lengths)
     council_reserve = (
-        max(0, council_size) * STAGE1_CANDIDATE_TOKENS + STAGE3_SYNTHESIS_TOKENS
+        max(0, council_size) * (STAGE1_CANDIDATE_TOKENS + STAGE2_REVIEW_TOKENS)
+        + STAGE3_SYNTHESIS_TOKENS
         if council_size > 1
         else 0
     )

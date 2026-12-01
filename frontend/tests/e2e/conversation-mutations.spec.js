@@ -76,3 +76,79 @@ test('composer locks while a conversation mutation is in flight', async ({ page 
 
   await expect(page.getByPlaceholder('Ask your question...')).toBeVisible();
 });
+
+test('partial bulk deletion keeps remaining conversations visible', async ({ page }) => {
+  const remainingConversation = {
+    ...CONVERSATION,
+    id: 'conv-delete-failure',
+    title: 'Conversation That Remains',
+  };
+  let partialDeleteRequested = false;
+
+  await page.route(/\/api\//, async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const method = request.method();
+
+    if (path === '/api/conversations' && method === 'GET') {
+      const conversations = partialDeleteRequested
+        ? [
+            {
+              id: remainingConversation.id,
+              created_at: remainingConversation.created_at,
+              title: remainingConversation.title,
+              message_count: remainingConversation.messages.length,
+            },
+          ]
+        : [
+            {
+              id: CONVERSATION.id,
+              created_at: CONVERSATION.created_at,
+              title: CONVERSATION.title,
+              message_count: CONVERSATION.messages.length,
+            },
+            {
+              id: remainingConversation.id,
+              created_at: remainingConversation.created_at,
+              title: remainingConversation.title,
+              message_count: remainingConversation.messages.length,
+            },
+          ];
+      return json(route, conversations);
+    }
+
+    if (path === '/api/conversations' && method === 'DELETE') {
+      partialDeleteRequested = true;
+      return json(
+        route,
+        {
+          status: 'partial',
+          deleted_conversation_ids: [CONVERSATION.id],
+          failed_conversations: [
+            { conversation_id: remainingConversation.id },
+          ],
+        },
+        207
+      );
+    }
+
+    if (path === '/api/council/config' && method === 'GET') {
+      return json(route, CONFIG);
+    }
+
+    return json(route, { detail: `Unhandled mock API route: ${method} ${path}` }, 500);
+  });
+
+  page.on('dialog', (dialog) => dialog.accept());
+  await page.goto('/');
+  await expect(page.getByText('Mutable Conversation', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Clear History' }).click();
+
+  await expect(
+    page.getByText('Conversation That Remains', { exact: true })
+  ).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText(
+    'Could not delete conv-delete-failure. They remain in the conversation list.'
+  );
+});

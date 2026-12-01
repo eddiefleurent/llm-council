@@ -129,6 +129,62 @@ async def test_delete_endpoints_reject_active_generations(app_client):
     assert storage.get_conversation("active") is None
 
 
+async def test_bulk_delete_preserves_runs_for_conversations_that_remain(
+    monkeypatch, app_client
+):
+    storage.create_conversation("conv-delete-success")
+    storage.create_conversation("conv-delete-failure")
+    deleted_run_id = run_manager.create_run("conv-delete-success", "council", "peer")
+    retained_run_id = run_manager.create_run("conv-delete-failure", "council", "peer")
+    for run_id in (deleted_run_id, retained_run_id):
+        run_manager.publish_event(run_id, {"type": "run_started", "run_id": run_id})
+        run_manager.complete_run(
+            run_id,
+            "complete",
+            result={"ok": True},
+            terminal_event={"type": "complete"},
+        )
+    retained_run_before_delete = run_manager.get_run(retained_run_id)
+    assert retained_run_before_delete is not None
+
+    real_remove = storage.os.remove
+
+    def remove_with_one_failure(path):
+        if path.endswith("conv-delete-failure.json"):
+            raise PermissionError("file is locked")
+        real_remove(path)
+
+    monkeypatch.setattr(storage.os, "remove", remove_with_one_failure)
+    response = await app_client.delete("/api/conversations?confirm=true")
+
+    assert response.status_code == 207
+    assert response.json() == {
+        "status": "partial",
+        "deleted_conversation_ids": ["conv-delete-success"],
+        "failed_conversations": [
+            {
+                "conversation_id": "conv-delete-failure",
+                "filename": "conv-delete-failure.json",
+                "error": "file is locked",
+            }
+        ],
+    }
+    assert storage.get_conversation("conv-delete-success") is None
+    assert storage.get_conversation("conv-delete-failure") is not None
+    assert run_manager.get_run(deleted_run_id) is None
+
+    retained_run = run_manager.get_run(retained_run_id)
+    assert retained_run is not None
+    assert retained_run["last_seq"] == retained_run_before_delete["last_seq"]
+    retained_events = [
+        event async for _, event in run_manager.stream_events(retained_run_id)
+    ]
+    assert [event["type"] for event in retained_events] == [
+        "run_started",
+        "complete",
+    ]
+
+
 async def test_stream_generation_blocks_conversation_deletion(monkeypatch, app_client):
     storage.create_conversation("stream")
     release_worker = asyncio.Event()
@@ -380,6 +436,33 @@ async def test_raw_exception_not_persisted_in_runs_error(app_client):
     assert run["status"] == "failed"
     assert run["error"] == "Generation failed"
     assert "SECRET_INTERNAL_TOKEN_12345" not in (run["error"] or "")
+
+
+async def test_finalization_error_still_releases_generation_admission(
+    monkeypatch, app_client
+):
+    conversation_id = "conv-finalize-error"
+    run_id = run_manager.create_run(conversation_id, "council", "peer")
+    sink = main._RunEventSink(run_id)
+
+    def fail_completion(*args, **kwargs):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(run_manager, "complete_run", fail_completion)
+    main.active_generations.add(conversation_id)
+    worker_task = asyncio.create_task(asyncio.sleep(0))
+    main._attach_active_generation_cleanup(
+        worker_task, conversation_id=conversation_id, run_sink=sink
+    )
+
+    await worker_task
+    for _ in range(20):
+        if conversation_id not in main.active_generations:
+            break
+        await asyncio.sleep(0.01)
+
+    assert conversation_id not in main.active_generations
+    assert sink.completed is False
 
 
 async def test_lifespan_startup_fails_stale_running_runs_and_reattach_terminates(

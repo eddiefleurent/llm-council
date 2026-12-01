@@ -381,15 +381,15 @@ def update_conversation_config(
     save_conversation(conversation)
 
 
-def delete_all_conversations() -> list[dict[str, str]]:
+def delete_all_conversations() -> tuple[list[str], list[dict[str, str]]]:
     """
     Delete all conversation files from the data directory.
 
     Returns:
-        List of dicts with 'filename' and 'error' for any files that failed to delete.
-        Empty list if all deletions succeeded.
+        A tuple containing deleted conversation IDs and failure details.
     """
     ensure_data_dir()
+    deleted_ids = []
     failures = []
     for filename in os.listdir(DATA_DIR):
         if filename.endswith(".json"):
@@ -397,8 +397,16 @@ def delete_all_conversations() -> list[dict[str, str]]:
             try:
                 os.remove(path)
             except OSError as e:
-                failures.append({"filename": filename, "error": str(e)})
-    return failures
+                failures.append(
+                    {
+                        "conversation_id": Path(filename).stem,
+                        "filename": filename,
+                        "error": str(e),
+                    }
+                )
+            else:
+                deleted_ids.append(Path(filename).stem)
+    return deleted_ids, failures
 
 
 def delete_conversation(conversation_id: str) -> bool:

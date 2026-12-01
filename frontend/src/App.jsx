@@ -199,7 +199,25 @@ function App() {
     if (isGenerating) return;
     setIsMutatingConversations(true);
     try {
-      await api.deleteAllConversations();
+      const result = await api.deleteAllConversations();
+      if (result.status === 'partial') {
+        const remaining = await api.listConversations();
+        setConversations(remaining);
+        const currentConversationRemains = remaining.some(
+          (conversation) => conversation.id === currentConversationId
+        );
+        if (!currentConversationRemains) {
+          resetToDraftConversation();
+        }
+        const failedIds = result.failed_conversations
+          .map(({ conversation_id }) => conversation_id)
+          .join(', ');
+        setSendError({
+          conversationId: currentConversationRemains ? currentConversationId : null,
+          message: `Could not delete ${failedIds}. They remain in the conversation list.`,
+        });
+        return;
+      }
       setConversations([]);
       setCurrentConversationId(null);
       resetToDraftConversation();

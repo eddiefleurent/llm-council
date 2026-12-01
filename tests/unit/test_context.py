@@ -10,6 +10,7 @@ from backend.context import (
     MAX_SUMMARY_CHARS,
     RESERVED_OUTPUT_AND_FRAMING_TOKENS,
     STAGE1_CANDIDATE_TOKENS,
+    STAGE2_REVIEW_TOKENS,
     STAGE3_SYNTHESIS_TOKENS,
     ContextBudgetError,
     build_context_messages,
@@ -173,12 +174,17 @@ def test_compute_context_budget_reserves_for_council_amplification():
     expected = (
         128_000
         - RESERVED_OUTPUT_AND_FRAMING_TOKENS
-        - (4 * STAGE1_CANDIDATE_TOKENS + STAGE3_SYNTHESIS_TOKENS)
+        - (
+            4 * STAGE1_CANDIDATE_TOKENS
+            + 4 * STAGE2_REVIEW_TOKENS
+            + STAGE3_SYNTHESIS_TOKENS
+        )
     )
     assert budget == expected
     assert (
         budget
         + 4 * STAGE1_CANDIDATE_TOKENS
+        + 4 * STAGE2_REVIEW_TOKENS
         + STAGE3_SYNTHESIS_TOKENS
         + RESERVED_OUTPUT_AND_FRAMING_TOKENS
         <= 128_000
