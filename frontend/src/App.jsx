@@ -199,9 +199,32 @@ function App() {
     if (isGenerating) return;
     setIsMutatingConversations(true);
     try {
-      await api.deleteAllConversations();
+      const result = await api.deleteAllConversations();
+      if (result.status === 'partial') {
+        const deletedIds = new Set(result.deleted_conversation_ids);
+        setConversations((previous) =>
+          previous.filter((conversation) => !deletedIds.has(conversation.id))
+        );
+        if (deletedIds.has(localStorage.getItem('lastConversationId'))) {
+          localStorage.removeItem('lastConversationId');
+        }
+        const selectedId = currentConversationIdRef.current;
+        const selectedConversationDeleted = deletedIds.has(selectedId);
+        if (selectedConversationDeleted) {
+          resetToDraftConversation();
+        }
+        const failedIds = result.failed_conversations
+          .map(({ conversation_id }) => conversation_id)
+          .join(', ');
+        setSendError({
+          conversationId: selectedConversationDeleted ? null : selectedId,
+          message: `Could not delete ${failedIds}. They remain in the conversation list.`,
+        });
+        await loadConversations();
+        return;
+      }
       setConversations([]);
-      setCurrentConversationId(null);
+      localStorage.removeItem('lastConversationId');
       resetToDraftConversation();
     } catch (error) {
       console.error('Failed to clear conversations:', error);
@@ -395,6 +418,11 @@ function App() {
               // Title updated; conversations list will refresh on 'complete'
               break;
 
+            case 'run_started':
+            case 'stage3_delta':
+            case 'stage3_reset':
+              break;
+
             case 'complete':
               receivedTerminalEvent = true;
               loadConversations();
@@ -511,6 +539,18 @@ function App() {
             case 'title_complete':
               // Reload conversations to get updated title
               loadConversations();
+              break;
+
+            case 'run_started':
+            case 'stage1_model_complete':
+            case 'stage1_model_error':
+            case 'stage2_model_complete':
+            case 'stage2_model_error':
+            case 'rebuttal_start':
+            case 'rebuttal_complete':
+            case 'rebuttal_skipped':
+            case 'stage3_delta':
+            case 'stage3_reset':
               break;
 
             case 'complete':

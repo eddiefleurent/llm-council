@@ -432,7 +432,7 @@ async def test_failed_synthesis_resume_reuses_completed_stages(
         calls.append(model)
         if model == "a":
             return {"content": "candidate answer"}
-        if kwargs.get("max_tokens") == 4096:
+        if messages[0]["content"] == council.REVIEW_POLICY:
             return {
                 "content": '{"evaluation": "Response A is accurate.", "final_ranking": ["Response A"]}'
             }
@@ -577,3 +577,557 @@ async def test_run_shares_discovery_across_stages_and_refreshes_next_run(
     await council.run_full_council(inputs, checkpoint=snapshots[-1])
     assert len(discovery_calls) == 2
     assert len(completions) == 30
+
+
+async def test_web_search_applies_online_only_to_stage1_and_chairman_direct(
+    monkeypatch, fake_models
+):
+    recorded: list[tuple[str, str]] = []
+
+    async def query(model, messages, **kwargs):
+        system = messages[0]["content"] if messages else ""
+        if system == council.STAGE1_POLICY:
+            recorded.append(("stage1", model))
+            return {"content": f"answer from {model}"}
+        if system == council.REVIEW_POLICY:
+            recorded.append(("stage2", model))
+            return {
+                "content": json.dumps(
+                    {
+                        "evaluation": "Response A is supported.",
+                        "final_ranking": ["Response A", "Response B"],
+                    }
+                )
+            }
+        if system == council.SYNTHESIS_POLICY:
+            recorded.append(("stage3", model))
+            return {"content": "synthesized"}
+        recorded.append(("direct", model))
+        return {"content": "direct"}
+
+    monkeypatch.setattr(council, "query_model", query)
+    await council.run_full_council(
+        [{"role": "user", "content": "q"}],
+        ["a", "b"],
+        "a",
+        web_search_enabled=True,
+    )
+    assert ("stage1", "a:online") in recorded
+    assert ("stage1", "b:online") in recorded
+    assert ("stage2", "a") in recorded
+    assert ("stage2", "b") in recorded
+    assert ("stage3", "a") in recorded
+    assert ("stage2", "a:online") not in recorded
+    assert ("stage3", "a:online") not in recorded
+
+    await council.chairman_direct_response(
+        [{"role": "user", "content": "q"}],
+        chairman_model="a",
+        web_search_enabled=True,
+    )
+    assert ("direct", "a:online") in recorded
+
+
+async def test_stage1_policy_skipped_if_system_prompt_already_present(
+    monkeypatch, fake_models
+):
+    seen_messages = []
+
+    async def query(model, messages, **kwargs):
+        seen_messages.append(messages)
+        return {"content": "ok"}
+
+    monkeypatch.setattr(council, "query_model", query)
+    await council.stage1_collect_responses(
+        [
+            {"role": "system", "content": "custom system"},
+            {"role": "user", "content": "q"},
+        ],
+        ["a"],
+    )
+    assert seen_messages[0][0] == {"role": "system", "content": "custom system"}
+    assert len(seen_messages[0]) == 2
+
+
+async def test_per_model_events_stage3_delta_and_anonymous_ranking_signals(
+    monkeypatch, fake_models
+):
+    events: list[dict] = []
+
+    async def on_event(event: dict) -> None:
+        events.append(event)
+
+    stage3_prompts: list[str] = []
+
+    async def query(model, messages, **kwargs):
+        system = messages[0]["content"]
+        if system == council.STAGE1_POLICY:
+            if model == "a":
+                await asyncio.sleep(0.02)
+                return {"content": "slow answer a"}
+            return {"content": "fast answer b"}
+        if system == council.REVIEW_POLICY:
+            return {
+                "content": json.dumps(
+                    {
+                        "evaluation": "Response B is stronger.",
+                        "final_ranking": ["Response B", "Response A"],
+                    }
+                )
+            }
+        if system == council.SYNTHESIS_POLICY:
+            stage3_prompts.append(messages[-1]["content"])
+            on_delta = kwargs.get("on_delta")
+            assert on_delta is not None
+            await on_delta("chunk-1 ")
+            await on_delta("chunk-2")
+            return {"content": "chunk-1 chunk-2"}
+        return {"content": "fallback"}
+
+    monkeypatch.setattr(council, "query_model", query)
+    stage1, _stage2, stage3, _meta = await council.run_full_council(
+        [{"role": "user", "content": "Compare"}],
+        ["a", "b"],
+        "a",
+        False,
+        on_event=on_event,
+    )
+    # Deterministic input order preserved despite b finishing first.
+    assert [r["model"] for r in stage1] == ["a", "b"]
+    # Fast model emitted stage1_model_complete first.
+    s1_model_events = [e for e in events if e["type"] == "stage1_model_complete"]
+    assert [e["data"]["model"] for e in s1_model_events] == ["b", "a"]
+    assert any(e["type"] == "stage2_model_complete" for e in events)
+    deltas = [e["delta"] for e in events if e["type"] == "stage3_delta"]
+    assert deltas == ["chunk-1 ", "chunk-2"]
+    assert stage3["response"] == "chunk-1 chunk-2"
+    # Stage 3 prompt includes ranking signals using anonymous labels without leaking model IDs.
+    assert "Aggregate rankings:" in stage3_prompts[0]
+    assert "Tournament rankings:" in stage3_prompts[0]
+    assert "Response B" in stage3_prompts[0]
+
+
+@pytest.mark.parametrize("disagree", [True, False])
+async def test_debate_mode_rebuttal_on_disagreement_and_skip_on_consensus(
+    monkeypatch, fake_models, disagree
+):
+    events: list[dict] = []
+    stage3_prompts: list[str] = []
+
+    async def on_event(event: dict) -> None:
+        events.append(event)
+
+    async def query(model, messages, **kwargs):
+        system = messages[0]["content"]
+        if system == council.STAGE1_POLICY:
+            return {"content": f"candidate {model}"}
+        if system == council.REVIEW_POLICY:
+            if disagree and model == "b":
+                ranking = ["Response B", "Response A"]
+            else:
+                ranking = ["Response A", "Response B"]
+            return {
+                "content": json.dumps(
+                    {
+                        "evaluation": f"Review by {model}",
+                        "final_ranking": ranking,
+                    }
+                )
+            }
+        if system == council.REBUTTAL_POLICY:
+            return {"content": f"rebuttal from {model}"}
+        if system == council.SYNTHESIS_POLICY:
+            stage3_prompts.append(messages[-1]["content"])
+            return {"content": "synthesized debate"}
+        return {"content": "other"}
+
+    monkeypatch.setattr(council, "query_model", query)
+    _s1, _s2, _s3, metadata = await council.run_full_council(
+        [{"role": "user", "content": "Debate this"}],
+        ["a", "b"],
+        "a",
+        web_search_enabled=True,
+        review_mode="debate",
+        on_event=on_event,
+    )
+    event_types = [e["type"] for e in events]
+    if disagree:
+        assert "rebuttal_start" in event_types
+        assert "rebuttal_complete" in event_types
+        assert len(metadata["rebuttals"]) == 2
+        assert {r["model"] for r in metadata["rebuttals"]} == {"a", "b"}
+        assert "Candidate rebuttals:" in stage3_prompts[0]
+        assert "rebuttal from a" in stage3_prompts[0]
+        assert "rebuttal_skipped_reason" not in metadata
+    else:
+        assert "rebuttal_start" not in event_types
+        assert "rebuttal_complete" not in event_types
+        assert {"type": "rebuttal_skipped", "reason": "consensus"} in events
+        assert metadata["rebuttals"] == []
+        assert metadata["rebuttal_skipped_reason"] == "consensus"
+        assert "Candidate rebuttals:" not in stage3_prompts[0]
+
+
+async def test_debate_rebuttal_skips_for_stage3_time_budget_and_emits_event(
+    monkeypatch, fake_models
+):
+    events: list[dict] = []
+    rebuttal_called = False
+
+    async def on_event(event: dict) -> None:
+        events.append(event)
+
+    async def query(model, messages, **kwargs):
+        system = messages[0]["content"]
+        if system == council.STAGE1_POLICY:
+            await asyncio.sleep(0.25)
+            return {"content": f"candidate {model}"}
+        if system == council.REVIEW_POLICY:
+            await asyncio.sleep(0.25)
+            ranking = (
+                ["Response B", "Response A"]
+                if model == "b"
+                else ["Response A", "Response B"]
+            )
+            return {
+                "content": json.dumps(
+                    {
+                        "evaluation": "Review",
+                        "final_ranking": ranking,
+                    }
+                )
+            }
+        if system == council.REBUTTAL_POLICY:
+            nonlocal rebuttal_called
+            rebuttal_called = True
+            return {"content": "should not run"}
+        if system == council.SYNTHESIS_POLICY:
+            return {"content": "synthesized"}
+        return {"content": "other"}
+
+    monkeypatch.setattr(council, "query_model", query)
+    _s1, _s2, stage3, metadata = await council.run_full_council(
+        [{"role": "user", "content": "Debate under tight deadline"}],
+        ["a", "b"],
+        "a",
+        review_mode="debate",
+        deadline_seconds=0.8,
+        on_event=on_event,
+    )
+    assert not rebuttal_called
+    assert stage3["response"] == "synthesized"
+    assert metadata["rebuttals"] == []
+    assert metadata["rebuttal_skipped_reason"] == "time_budget"
+    assert {"type": "rebuttal_skipped", "reason": "time_budget"} in events
+
+
+async def test_debate_resume_from_checkpoint_with_rebuttal_skipped_reason(
+    monkeypatch, fake_models
+):
+    rebuttal_called = False
+    stage3_called = False
+
+    async def query(model, messages, **kwargs):
+        nonlocal rebuttal_called, stage3_called
+        system = messages[0]["content"]
+        if system == council.REBUTTAL_POLICY:
+            rebuttal_called = True
+            return {"content": "unexpected rebuttal"}
+        if system == council.SYNTHESIS_POLICY:
+            stage3_called = True
+            return {"content": "resumed synthesis"}
+        raise AssertionError(f"Unexpected query stage: {system}")
+
+    monkeypatch.setattr(council, "query_model", query)
+    checkpoint = {
+        "messages": [{"role": "user", "content": "Question"}],
+        "config": {
+            "council_models": ["a", "b"],
+            "chairman_model": "a",
+            "web_search_enabled": False,
+        },
+        "review_mode": "debate",
+        "prompt_version": council.PROMPT_VERSION,
+        "errors": {"stage1": [], "stage2": [], "stage3": []},
+        "stage1": [
+            {"model": "a", "response": "answer a"},
+            {"model": "b", "response": "answer b"},
+        ],
+        "stage2": [
+            {
+                "model": "a",
+                "ranking": '{"evaluation":"ok","final_ranking":["Response A","Response B"]}',
+                "parsed_ranking": ["Response A", "Response B"],
+                "review": {
+                    "evaluation": "ok",
+                    "final_ranking": ["Response A", "Response B"],
+                },
+            },
+            {
+                "model": "b",
+                "ranking": '{"evaluation":"ok","final_ranking":["Response B","Response A"]}',
+                "parsed_ranking": ["Response B", "Response A"],
+                "review": {
+                    "evaluation": "ok",
+                    "final_ranking": ["Response B", "Response A"],
+                },
+            },
+        ],
+        "label_to_model": {"Response A": "a", "Response B": "b"},
+        "rebuttal_skipped_reason": "time_budget",
+    }
+    _s1, _s2, stage3, metadata = await council.run_full_council(
+        checkpoint["messages"],
+        checkpoint=checkpoint,
+    )
+    assert not rebuttal_called
+    assert stage3_called
+    assert stage3["response"] == "resumed synthesis"
+    assert metadata["rebuttals"] == []
+    assert metadata["rebuttal_skipped_reason"] == "time_budget"
+
+
+async def test_debate_enforces_rebuttal_cutoff_before_synthesis(
+    monkeypatch, fake_models
+):
+    events = []
+    cancelled = []
+
+    async def query(model, messages, **_kwargs):
+        system = messages[0]["content"]
+        if system == council.STAGE1_POLICY:
+            return {"content": f"candidate {model}"}
+        if system == council.REVIEW_POLICY:
+            ranking = ["Response A", "Response B"]
+            return {
+                "content": json.dumps(
+                    {
+                        "evaluation": "Review",
+                        "final_ranking": ranking if model == "a" else ranking[::-1],
+                    }
+                )
+            }
+        if system == council.REBUTTAL_POLICY:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(model)
+        assert system == council.SYNTHESIS_POLICY
+        return {"content": "synthesized"}
+
+    async def on_event(event):
+        events.append(event)
+
+    monkeypatch.setattr(council, "query_model", query)
+    _, _, stage3, metadata = await council.run_full_council(
+        [{"role": "user", "content": "q"}],
+        ["a", "b"],
+        "a",
+        review_mode="debate",
+        deadline_seconds=0.6,
+        on_event=on_event,
+    )
+    assert sorted(cancelled) == ["a", "b"]
+    assert stage3["response"] == "synthesized"
+    assert metadata["errors"]["rebuttal"][0]["error_type"] == "timeout"
+    assert any(event["type"] == "rebuttal_complete" for event in events)
+
+
+async def test_stage3_coalesces_deltas_and_forwards_stage3_reset(
+    monkeypatch, fake_models
+):
+    from backend.engine import deliberation
+
+    events: list[dict] = []
+
+    async def on_event(event: dict) -> None:
+        events.append(event)
+
+    async def query(model, messages, **kwargs):
+        on_delta = kwargs.get("on_delta")
+        on_reset = kwargs.get("on_reset")
+        assert on_delta is not None
+        assert on_reset is not None
+        await on_delta("bad-1 ")
+        await on_delta("bad-2")
+        await on_reset()
+        for _ in range(10):
+            await on_delta("x")
+        return {"content": "xxxxxxxxxx"}
+
+    monkeypatch.setattr(council, "query_model", query)
+    stage3, errors = await deliberation.stage3_synthesize_final(
+        "q",
+        [{"model": "a", "response": "ans"}],
+        [],
+        {"Response A": "a"},
+        [],
+        [],
+        "a",
+        on_event=on_event,
+    )
+    assert errors == []
+    assert stage3["response"] == "xxxxxxxxxx"
+    reset_idx = next(i for i, e in enumerate(events) if e["type"] == "stage3_reset")
+    before_reset = [
+        e["delta"] for e in events[:reset_idx] if e["type"] == "stage3_delta"
+    ]
+    assert "".join(before_reset) == "bad-1 "
+    assert all("bad-2" not in delta for delta in before_reset)
+    after_reset = [
+        e["delta"] for e in events[reset_idx + 1 :] if e["type"] == "stage3_delta"
+    ]
+    assert "".join(after_reset) == "xxxxxxxxxx"
+    # 10 rapid single-char tokens coalesce into far fewer than 10 events.
+    assert len(after_reset) <= 2
+
+
+async def test_stage3_flushes_while_provider_is_idle_and_resets_after_failure(
+    monkeypatch, fake_models
+):
+    events = []
+    trailing_delta_seen = asyncio.Event()
+
+    async def on_event(event):
+        events.append(event)
+        if event.get("delta") == "trailing":
+            trailing_delta_seen.set()
+
+    async def query(_model, _messages, *, on_delta, **_kwargs):
+        await on_delta("first")
+        await on_delta("trailing")
+        await asyncio.wait_for(trailing_delta_seen.wait(), timeout=0.8)
+        await on_delta("discarded")
+        return ModelQueryError("network", "Model connection failed")
+
+    monkeypatch.setattr(council, "query_model", query)
+    _stage3, errors = await council.stage3_synthesize_final(
+        "q", [], [], {}, [], [], "a", on_event=on_event
+    )
+    assert errors[0]["error_type"] == "network"
+    assert events == [
+        {"type": "stage3_delta", "delta": "first"},
+        {"type": "stage3_delta", "delta": "trailing"},
+        {"type": "stage3_reset"},
+    ]
+
+
+async def test_synthesis_keeps_utf8_reviews_and_uses_remaining_context(monkeypatch):
+    from backend.context import estimate_tokens
+
+    query_text = "q"
+    evaluation = "結論" * 100
+    limits = {}
+
+    async def query(_model, messages, *, max_tokens, context_limit):
+        assert evaluation in messages[-1]["content"]
+        input_tokens = sum(estimate_tokens(msg["content"]) for msg in messages)
+        assert max_tokens == context_limit - input_tokens == 20
+        return {"content": "answer"}
+
+    async def capture_prompt(_model, messages, **_kwargs):
+        limits["stage3"] = sum(estimate_tokens(msg["content"]) for msg in messages) + 20
+        return {"content": "answer"}
+
+    monkeypatch.setattr(council, "query_model", capture_prompt)
+    reviews = [{"review": {"evaluation": evaluation, "final_ranking": []}}]
+    await council.stage3_synthesize_final(
+        query_text, [], reviews, {}, [], [], "a", catalog={}
+    )
+    catalog = {"a": SimpleNamespace(context_length=limits["stage3"])}
+    monkeypatch.setattr(council, "query_model", query)
+    stage3, errors = await council.stage3_synthesize_final(
+        query_text, [], reviews, {}, [], [], "a", catalog=catalog
+    )
+    assert not errors
+    assert stage3["response"] == "answer"
+
+
+def test_debate_candidate_selection_deterministic_and_prefers_distinct_top_picks():
+    from backend.engine.deliberation import _select_debate_candidates
+
+    label_to_model = {
+        "Response A": "m-a",
+        "Response B": "m-b",
+        "Response C": "m-c",
+    }
+    # Reviewer 1 & 2 pick A, Reviewer 3 picks C; B has 0 top picks.
+    stage1 = [{"model": "m-a"}, {"model": "m-b"}, {"model": "m-c"}]
+    stage2 = [
+        {"parsed_ranking": ["Response A", "Response B", "Response C"]},
+        {"parsed_ranking": ["Response A", "Response B", "Response C"]},
+        {"parsed_ranking": ["Response C", "Response B", "Response A"]},
+    ]
+    agg = council.calculate_aggregate_rankings(stage2, label_to_model)
+    tourn = council.calculate_tournament_rankings(stage2, label_to_model)
+    should_rebut, top_labels, reason = _select_debate_candidates(
+        stage1, stage2, agg, tourn, label_to_model
+    )
+    assert should_rebut is True
+    assert reason is None
+    assert top_labels == ["Response A", "Response C"]
+
+    # Complete tie across A and B breaks deterministically by label order.
+    tied_s2 = [
+        {"parsed_ranking": ["Response B", "Response A"]},
+        {"parsed_ranking": ["Response A", "Response B"]},
+    ]
+    tied_map = {"Response A": "z-model", "Response B": "a-model"}
+    should_rebut_2, tied_labels, _ = _select_debate_candidates(
+        [{"model": "z-model"}, {"model": "a-model"}],
+        tied_s2,
+        council.calculate_aggregate_rankings(tied_s2, tied_map),
+        council.calculate_tournament_rankings(tied_s2, tied_map),
+        tied_map,
+    )
+    assert should_rebut_2 is True
+    assert tied_labels == ["Response A", "Response B"]
+
+
+async def test_stage1_and_stage2_cancel_pending_tasks_on_timeout(
+    monkeypatch, fake_models
+):
+    stage1_cancelled = asyncio.Event()
+    stage2_cancelled = asyncio.Event()
+
+    async def slow_stage1_query(model, messages, **kwargs):
+        if model == "b":
+            return {"content": "fast"}
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            stage1_cancelled.set()
+            raise
+        return {"content": "slow"}
+
+    monkeypatch.setattr(council, "query_model", slow_stage1_query)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.03):
+            await council.stage1_collect_responses(
+                [{"role": "user", "content": "q"}], ["a", "b"]
+            )
+    assert stage1_cancelled.is_set()
+
+    async def slow_stage2_query(model, messages, **kwargs):
+        if model == "b":
+            return {
+                "content": json.dumps(
+                    {"evaluation": "ok", "final_ranking": ["Response A"]}
+                )
+            }
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            stage2_cancelled.set()
+            raise
+        return {
+            "content": json.dumps({"evaluation": "ok", "final_ranking": ["Response A"]})
+        }
+
+    monkeypatch.setattr(council, "query_model", slow_stage2_query)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.03):
+            await council.stage2_collect_rankings(
+                "q", [{"model": "a", "response": "A"}], ["a", "b"]
+            )
+    assert stage2_cancelled.is_set()

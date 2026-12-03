@@ -29,6 +29,9 @@ async def client(monkeypatch, tmp_path):
         ("PUT", "/api/council/config"),
         ("POST", "/api/conversations/abc/message/stream"),
         ("GET", "/api/debug/config"),
+        ("GET", "/api/runs/run-123"),
+        ("GET", "/api/runs/run-123/events"),
+        ("GET", "/api/conversations/abc/active-run"),
     ],
 )
 @pytest.mark.parametrize(
