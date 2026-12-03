@@ -7,8 +7,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from .config import get_council_config
+from .config import OPENROUTER_REASONING_EFFORT, get_council_config
 from .file_ingestion import AttachmentPayload, build_attachment_context_block
+from .models import get_cached_catalog, model_supports_reasoning
 from .openrouter import ModelQueryError, query_model
 
 logger = logging.getLogger(__name__)
@@ -18,8 +19,10 @@ DEFAULT_CONTEXT_BUDGET = 48_000
 MAX_CONTEXT_BUDGET = 128_000
 RESERVED_OUTPUT_AND_FRAMING_TOKENS = 16_384
 STAGE1_CANDIDATE_TOKENS = 8_192
+STAGE1_REASONING_CANDIDATE_TOKENS = 16_384
 STAGE2_REVIEW_TOKENS = 8_192
 STAGE3_SYNTHESIS_TOKENS = 12_288
+STAGE3_REASONING_SYNTHESIS_TOKENS = 16_384
 MAX_SUMMARY_CONCURRENCY = 3
 
 
@@ -38,11 +41,19 @@ Conversation:
 {chunk}
 
 Concise summary:"""
+    catalog = get_cached_catalog()
+    info = catalog.get(model.removesuffix(":online")) if catalog else None
+    is_reasoning = model_supports_reasoning(info)
+    query_kwargs: dict[str, Any] = {
+        "timeout": 30.0,
+        "max_tokens": 4096 if is_reasoning else 2048,
+    }
+    if is_reasoning and OPENROUTER_REASONING_EFFORT != "off":
+        query_kwargs["reasoning"] = {"effort": "low"}
     response = await query_model(
         model,
         [{"role": "user", "content": summary_prompt}],
-        timeout=30.0,
-        max_tokens=2048,
+        **query_kwargs,
     )
     if (
         isinstance(response, ModelQueryError)
@@ -151,12 +162,33 @@ def compute_context_budget(
     if not lengths:
         return default_budget
     min_ctx = min(lengths)
-    council_reserve = (
-        max(0, council_size) * (STAGE1_CANDIDATE_TOKENS + STAGE2_REVIEW_TOKENS)
-        + STAGE3_SYNTHESIS_TOKENS
-        if council_size > 1
-        else 0
-    )
+    if council_size > 1:
+        panel_ids = model_ids[:council_size]
+        panel_candidate_reserve = sum(
+            STAGE1_REASONING_CANDIDATE_TOKENS
+            if model_supports_reasoning(catalog.get(mid.removesuffix(":online")))
+            else STAGE1_CANDIDATE_TOKENS
+            for mid in panel_ids
+        )
+        # If fewer model_ids were passed than council_size (e.g. unit tests),
+        # pad remaining seats using the default candidate reserve.
+        remaining_seats = max(0, council_size - len(panel_ids))
+        panel_candidate_reserve += remaining_seats * STAGE1_CANDIDATE_TOKENS
+        chairman_id = model_ids[-1]
+        chairman_reserve = (
+            STAGE3_REASONING_SYNTHESIS_TOKENS
+            if model_supports_reasoning(
+                catalog.get(chairman_id.removesuffix(":online"))
+            )
+            else STAGE3_SYNTHESIS_TOKENS
+        )
+        council_reserve = (
+            panel_candidate_reserve
+            + max(0, council_size) * STAGE2_REVIEW_TOKENS
+            + chairman_reserve
+        )
+    else:
+        council_reserve = 0
     available = min_ctx - reserved_tokens - council_reserve
     fallback = min_ctx // (council_size + 1) if council_size > 1 else min_ctx // 2
     available = max(2048, available, fallback)

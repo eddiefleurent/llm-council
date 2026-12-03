@@ -700,3 +700,243 @@ async def test_on_delta_and_on_reset_exceptions_do_not_cause_model_query_error(
     )
     assert isinstance(result, dict)
     assert result["content"] == "ok"
+
+
+async def test_empty_response_length_retries_once_adaptively_then_fails_fast(
+    monkeypatch,
+):
+    real_client = httpx.AsyncClient
+    payloads: list[dict] = []
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+
+    def respond(request):
+        payloads.append(json.loads(request.content.decode("utf-8")))
+        return _sse_response(
+            {
+                "choices": [
+                    {"delta": {"reasoning": "deep thought"}, "finish_reason": "length"}
+                ]
+            }
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    result = await openrouter.query_model(
+        "anthropic/claude-opus",
+        [{"role": "user", "content": "q"}],
+        max_tokens=8192,
+        context_limit=100_000,
+        reasoning={"effort": "medium"},
+    )
+    assert isinstance(result, openrouter.ModelQueryError)
+    assert result.error_type == "empty_response"
+    assert "exhausted max_tokens (16384)" in result.message
+    # At most 2 attempts (initial + 1 adaptive retry), never 4 identical loops.
+    assert len(payloads) == 2
+    assert payloads[0]["max_tokens"] == 8192
+    assert payloads[0]["reasoning"] == {"effort": "medium"}
+    assert payloads[1]["max_tokens"] == 16384
+    assert payloads[1]["reasoning"] == {"effort": "low"}
+
+
+async def test_empty_response_length_recovers_on_adaptive_retry(monkeypatch):
+    real_client = httpx.AsyncClient
+    payloads: list[dict] = []
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+
+    def respond(request):
+        payloads.append(json.loads(request.content.decode("utf-8")))
+        if len(payloads) == 1:
+            return _sse_response(
+                {
+                    "choices": [
+                        {"delta": {"reasoning": "thinking"}, "finish_reason": "length"}
+                    ]
+                }
+            )
+        return _sse_response(
+            {"choices": [{"delta": {"content": "recovered"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    result = await openrouter.query_model(
+        "anthropic/claude-opus",
+        [{"role": "user", "content": "q"}],
+        max_tokens=8192,
+        context_limit=100_000,
+        reasoning={"effort": "medium"},
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "recovered"
+    assert result["attempts"] == 2
+    assert payloads[1]["reasoning"] == {"effort": "low"}
+    assert payloads[1]["max_tokens"] == 16384
+
+
+async def test_http_400_with_reasoning_falls_back_without_reasoning(monkeypatch):
+    real_client = httpx.AsyncClient
+    payloads: list[dict] = []
+
+    def respond(request):
+        body = json.loads(request.content.decode("utf-8"))
+        payloads.append(body)
+        if "reasoning" in body:
+            return httpx.Response(400, json={"error": {"message": "unsupported"}})
+        return _sse_response(
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    result = await openrouter.query_model(
+        "x-ai/grok",
+        [{"role": "user", "content": "q"}],
+        reasoning={"effort": "medium"},
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "ok"
+    assert len(payloads) == 2
+    assert payloads[0]["reasoning"] == {"effort": "medium"}
+    assert "reasoning" not in payloads[1]
+
+
+async def test_deadline_timeout_reports_streaming_reasoning_and_last_failure(
+    monkeypatch,
+):
+    import asyncio
+
+    real_client = httpx.AsyncClient
+
+    class ReasoningOnlyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield (
+                b'data: {"choices": [{"delta": {"reasoning": "still thinking"}}]}\n\n'
+            )
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, stream=ReasoningOnlyStream())
+            ),
+            **kwargs,
+        ),
+    )
+    result = await openrouter.query_model(
+        "x-ai/grok", [{"role": "user", "content": "q"}], timeout=0.05
+    )
+    assert isinstance(result, openrouter.ModelQueryError)
+    assert result.error_type == "timeout"
+    assert "while streaming reasoning" in result.message
+
+    # Also verify deadline expiration after a retriable failure reports last_failure.
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(429)),
+            **kwargs,
+        ),
+    )
+    result2 = await openrouter.query_model(
+        "x-ai/grok", [{"role": "user", "content": "q"}], timeout=0.05
+    )
+    assert isinstance(result2, openrouter.ModelQueryError)
+    assert result2.error_type == "timeout"
+    assert "Rate limit exceeded" in result2.message
+
+
+async def test_adaptive_length_retry_respects_provider_max_completion_tokens(
+    monkeypatch,
+):
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+
+    # Case 1: max_tokens is already at provider max_completion_tokens (8000),
+    # so adaptive retry lowers effort to "low" without exceeding 8000.
+    payloads: list[dict] = []
+
+    def respond_effort_only(request):
+        body = json.loads(request.content.decode("utf-8"))
+        payloads.append(body)
+        if len(payloads) == 1:
+            return _sse_response(
+                {
+                    "choices": [
+                        {"delta": {"reasoning": "thinking"}, "finish_reason": "length"}
+                    ]
+                }
+            )
+        return _sse_response(
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(respond_effort_only), **kwargs
+        ),
+    )
+
+    result = await openrouter.query_model(
+        "anthropic/claude-opus",
+        [{"role": "user", "content": "q"}],
+        max_tokens=8000,
+        context_limit=100_000,
+        max_completion_tokens=8000,
+        reasoning={"effort": "medium"},
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "ok"
+    assert len(payloads) == 2
+    assert payloads[1]["max_tokens"] == 8000
+    assert payloads[1]["reasoning"] == {"effort": "low"}
+
+    # Case 2: already at max_completion_tokens AND effort="low" -> fail fast in 1 call.
+    payloads2: list[dict] = []
+
+    def respond_always_length(request):
+        payloads2.append(json.loads(request.content.decode("utf-8")))
+        return _sse_response(
+            {
+                "choices": [
+                    {"delta": {"reasoning": "thinking"}, "finish_reason": "length"}
+                ]
+            }
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(respond_always_length), **kwargs
+        ),
+    )
+
+    result2 = await openrouter.query_model(
+        "anthropic/claude-opus",
+        [{"role": "user", "content": "q"}],
+        max_tokens=8000,
+        context_limit=100_000,
+        max_completion_tokens=8000,
+        reasoning={"effort": "low"},
+    )
+    assert isinstance(result2, openrouter.ModelQueryError)
+    assert result2.error_type == "empty_response"
+    assert len(payloads2) == 1
