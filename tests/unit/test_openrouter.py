@@ -18,6 +18,7 @@ def _sse_response(*frames: dict, done: bool = True) -> httpx.Response:
 
 @pytest.mark.parametrize("content", [None, "", "   "])
 async def test_empty_provider_answer_is_error(monkeypatch, content):
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
     real_client = httpx.AsyncClient
     transport = httpx.MockTransport(
         lambda request: _sse_response(
@@ -31,6 +32,87 @@ async def test_empty_provider_answer_is_error(monkeypatch, content):
     )
     response = await openrouter.query_model("model", [{"role": "user", "content": "q"}])
     assert response.error_type == "empty_response"
+
+
+async def test_empty_response_retries_then_succeeds(monkeypatch):
+    real_client = httpx.AsyncClient
+    calls = 0
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+
+    def respond(request):
+        nonlocal calls
+        calls += 1
+        content = " " if calls == 1 else "ok"
+        return _sse_response(
+            {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    events = []
+
+    async def delta(chunk):
+        events.append(chunk)
+
+    async def reset():
+        events.append("reset")
+
+    result = await openrouter.query_model(
+        "model", [{"role": "user", "content": "q"}], on_delta=delta, on_reset=reset
+    )
+    assert result["content"] == "ok"
+    assert result["attempts"] == calls == 2
+    assert events == [" ", "reset", "ok"]
+
+
+@pytest.mark.parametrize("succeed", [True, False])
+async def test_transport_error_retries_after_partial_stream(monkeypatch, succeed):
+    real_client = httpx.AsyncClient
+    calls = 0
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            raise httpx.RemoteProtocolError("connection lost")
+
+    def respond(request):
+        nonlocal calls
+        calls += 1
+        if succeed and calls == 2:
+            return _sse_response(
+                {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+            )
+        return httpx.Response(200, stream=BrokenStream())
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    events = []
+
+    async def delta(chunk):
+        events.append(chunk)
+
+    async def reset():
+        events.append("reset")
+
+    result = await openrouter.query_model(
+        "model", [{"role": "user", "content": "q"}], on_delta=delta, on_reset=reset
+    )
+    if succeed:
+        assert result["content"] == "ok"
+        assert calls == 2
+        assert events == ["partial", "reset", "ok"]
+    else:
+        assert result.error_type == "network"
+        assert "connection lost" in result.message
+        assert calls == openrouter._MAX_ATTEMPTS
+        assert events == ["partial", "reset"] * (calls - 1) + ["partial"]
 
 
 async def test_preserve_usage_citations_and_truncation(monkeypatch):
@@ -272,6 +354,27 @@ async def test_plain_json_completion_accepted(monkeypatch):
     result = await openrouter.query_model("model", [{"role": "user", "content": "q"}])
     assert result["content"] == "classic answer"
     assert result["generation_id"] == "generation"
+
+
+async def test_large_multiline_plain_json_completion(monkeypatch):
+    real_client = httpx.AsyncClient
+    content = "x" * 20000
+    body = json.dumps(
+        {"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+        indent=2,
+    )
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, content=body)
+            ),
+            **kwargs,
+        ),
+    )
+    result = await openrouter.query_model("model", [{"role": "user", "content": "q"}])
+    assert result["content"] == content
 
 
 async def test_incomplete_stream_retries_then_succeeds(monkeypatch):

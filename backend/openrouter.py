@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 4  # 1 initial + 3 retries
 _RETRY_WAIT = [1, 2, 4]  # seconds between attempts
 _RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_MAX_RAW_BODY_BYTES = 2 * 1024 * 1024
 
 
 @dataclass
@@ -239,8 +240,9 @@ async def _query_model(
                     if not line or line.startswith(":"):
                         continue
                     if not line.startswith("data:"):
-                        if len(raw_body) < 16384:
-                            raw_body.extend(line.encode("utf-8") + b"\n")
+                        remaining = _MAX_RAW_BODY_BYTES - len(raw_body)
+                        if remaining > 0:
+                            raw_body.extend((line.encode("utf-8") + b"\n")[:remaining])
                         continue
                     saw_data = True
                     data_str = line.removeprefix("data:").strip()
@@ -377,6 +379,19 @@ async def _query_model(
 
                 content = "".join(content_parts)
                 if not content.strip():
+                    if attempt < _MAX_ATTEMPTS - 1:
+                        wait = _RETRY_WAIT[attempt]
+                        logger.warning(
+                            "[%s] Empty response (finish_reason=%s, attempt %d/%d), retrying in %ds...",
+                            model,
+                            finish_reason,
+                            attempt + 1,
+                            _MAX_ATTEMPTS,
+                            wait,
+                        )
+                        needs_reset = emitted_delta
+                        await asyncio.sleep(wait)
+                        continue
                     return ModelQueryError(
                         "empty_response",
                         "Provider returned no usable text.",
@@ -413,6 +428,21 @@ async def _query_model(
                 message=f"Request timed out after {timeout}s. All {_MAX_ATTEMPTS} attempts failed.",
                 model=model,
             )
+        except httpx.TransportError as e:
+            if attempt < _MAX_ATTEMPTS - 1:
+                wait = _RETRY_WAIT[attempt]
+                logger.warning(
+                    "[%s] Network error: %s (attempt %d/%d), retrying in %ds...",
+                    model,
+                    e,
+                    attempt + 1,
+                    _MAX_ATTEMPTS,
+                    wait,
+                )
+                needs_reset = emitted_delta
+                await asyncio.sleep(wait)
+                continue
+            return ModelQueryError("network", f"Network error: {e}", model=model)
         except httpx.HTTPStatusError as e:
             return ModelQueryError(
                 error_type="unknown",

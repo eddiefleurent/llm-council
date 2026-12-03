@@ -1295,6 +1295,10 @@ def _summarize_errors(errors: list[dict[str, Any]]) -> str:
         summaries.append(f"{len(by_type['timeout'])} model(s) timed out")
     if "server" in by_type:
         summaries.append("OpenRouter server error")
+    if "network" in by_type:
+        summaries.append(
+            f"{len(by_type['network'])} model(s) encountered a network error"
+        )
 
     return "; ".join(summaries) if summaries else "Please try again."
 
