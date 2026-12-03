@@ -16,6 +16,7 @@ from .config import (
     OPENROUTER_API_KEY,
     OPENROUTER_API_URL,
     OPENROUTER_CALL_TIMEOUT,
+    OPENROUTER_FIRST_TOKEN_TIMEOUT,
     OPENROUTER_STALL_TIMEOUT,
 )
 
@@ -102,6 +103,7 @@ async def _query_model(
     timeout: float = OPENROUTER_CALL_TIMEOUT,
     *,
     stall_timeout: float = OPENROUTER_STALL_TIMEOUT,
+    first_token_timeout: float | None = None,
     max_tokens: int = 4096,
     response_format: dict | None = None,
     context_limit: int = 32000,
@@ -154,7 +156,17 @@ async def _query_model(
             "last_failure": None,
             "saw_reasoning": False,
             "saw_content": False,
+            "saw_keepalive": False,
         }
+    )
+    first_progress_limit = (
+        first_token_timeout
+        if first_token_timeout is not None
+        else (
+            max(stall_timeout, OPENROUTER_FIRST_TOKEN_TIMEOUT)
+            if stall_timeout >= OPENROUTER_STALL_TIMEOUT
+            else stall_timeout
+        )
     )
 
     async def _safe_on_delta(chunk: str) -> None:
@@ -190,6 +202,7 @@ async def _query_model(
         tracker["attempt"] = attempt + 1
         tracker["saw_reasoning"] = False
         tracker["saw_content"] = False
+        tracker["saw_keepalive"] = False
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
             raise TimeoutError
@@ -300,16 +313,48 @@ async def _query_model(
                 provider_error: Any = None
                 saw_data = False
                 saw_done = False
+                saw_progress = False
+                saw_keepalive = False
+                last_progress = time.monotonic()
                 # Upstream failures can arrive as a plain JSON body instead of
                 # SSE frames; keep non-data lines for classification.
                 raw_body = bytearray()
 
-                async for line in _iter_response_lines(response):
+                line_iter = _iter_response_lines(response)
+                while True:
+                    progress_limit = (
+                        stall_timeout if saw_progress else first_progress_limit
+                    )
+                    progress_remaining = progress_limit - (
+                        time.monotonic() - last_progress
+                    )
+                    if progress_remaining <= 0:
+                        raise httpx.ReadTimeout(
+                            "no model output received (keep-alives only)"
+                            if saw_keepalive and not saw_progress
+                            else "stream stalled without model progress"
+                        )
+                    try:
+                        async with asyncio.timeout(progress_remaining):
+                            line = await anext(line_iter)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise httpx.ReadTimeout(
+                            "no model output received (keep-alives only)"
+                            if saw_keepalive and not saw_progress
+                            else "stream stalled without model progress"
+                        ) from exc
+
                     line = line.strip()
                     # Blank separators and SSE comments (e.g.
-                    # ": OPENROUTER PROCESSING" keep-alives) carry no data
-                    # but still prove the connection is alive.
-                    if not line or line.startswith(b":"):
+                    # ": OPENROUTER PROCESSING" keep-alives) carry no model
+                    # output and must not reset the progress timer.
+                    if not line:
+                        continue
+                    if line.startswith(b":"):
+                        saw_keepalive = True
+                        tracker["saw_keepalive"] = True
                         continue
                     if not line.startswith(b"data:"):
                         if not saw_data and not line.startswith(
@@ -323,10 +368,14 @@ async def _query_model(
                             if raw_body:
                                 raw_body.extend(b"\n")
                             raw_body.extend(line)
+                            saw_progress = True
+                            last_progress = time.monotonic()
                         continue
                     saw_data = True
                     data_str = line.removeprefix(b"data:").strip()
                     if data_str == b"[DONE]":
+                        saw_progress = True
+                        last_progress = time.monotonic()
                         saw_done = True
                         break
                     try:
@@ -339,6 +388,8 @@ async def _query_model(
                     # OpenRouter can emit an error frame mid-stream when the
                     # underlying provider fails.
                     if "error" in chunk:
+                        saw_progress = True
+                        last_progress = time.monotonic()
                         provider_error = chunk["error"]
                         break
                     generation_id = chunk.get("id") or generation_id
@@ -350,15 +401,21 @@ async def _query_model(
                         delta = choice.get("delta") or {}
                         chunk_content = delta.get("content")
                         if chunk_content:
+                            saw_progress = True
+                            last_progress = time.monotonic()
                             tracker["saw_content"] = True
                             content_parts.append(chunk_content)
                             if on_delta is not None:
                                 emitted_delta = True
                                 await _safe_on_delta(chunk_content)
                         if delta.get("reasoning"):
+                            saw_progress = True
+                            last_progress = time.monotonic()
                             tracker["saw_reasoning"] = True
                             reasoning_parts.append(delta["reasoning"])
                         for detail in delta.get("reasoning_details") or []:
+                            saw_progress = True
+                            last_progress = time.monotonic()
                             tracker["saw_reasoning"] = True
                             idx = detail.get("index", len(reasoning_details))
                             if idx in reasoning_details:
@@ -373,8 +430,12 @@ async def _query_model(
                             else:
                                 reasoning_details[idx] = dict(detail)
                         if delta.get("annotations"):
+                            saw_progress = True
+                            last_progress = time.monotonic()
                             annotations.extend(delta["annotations"])
                         if choice.get("finish_reason"):
+                            saw_progress = True
+                            last_progress = time.monotonic()
                             finish_reason = choice["finish_reason"]
 
                 if provider_error is None and not saw_data and raw_body:
@@ -547,13 +608,15 @@ async def _query_model(
                     "attempts": attempt + 1,
                 }
 
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
+            detail = str(exc).strip() or "stream stall/timeout"
             if attempt < _MAX_ATTEMPTS - 1:
-                tracker["last_failure"] = "stream stall/timeout"
+                tracker["last_failure"] = detail
                 wait = _RETRY_WAIT[attempt]
                 logger.warning(
-                    "[%s] Timeout (attempt %d/%d), retrying in %ds...",
+                    "[%s] Timeout (%s, attempt %d/%d), retrying in %ds...",
                     model,
+                    detail,
                     attempt + 1,
                     _MAX_ATTEMPTS,
                     wait,
@@ -562,7 +625,7 @@ async def _query_model(
                 continue
             return ModelQueryError(
                 error_type="timeout",
-                message=f"Request timed out on all {_MAX_ATTEMPTS} attempts.",
+                message=f"Request timed out on all {_MAX_ATTEMPTS} attempts ({detail}).",
                 model=model,
             )
         except httpx.TransportError as e:
@@ -626,6 +689,7 @@ async def query_model(
         "last_failure": None,
         "saw_reasoning": False,
         "saw_content": False,
+        "saw_keepalive": False,
     }
     try:
         async with asyncio.timeout(timeout):
@@ -648,6 +712,8 @@ async def query_model(
             )
         elif tracker["saw_reasoning"] and not tracker["saw_content"]:
             message = "Model call deadline exceeded while streaming reasoning"
+        elif tracker["saw_keepalive"] and not tracker["saw_content"]:
+            message = "Model call deadline exceeded (no model output; keep-alives only)"
         else:
             message = "Model call deadline exceeded"
         result = ModelQueryError("timeout", message, model=model)
