@@ -974,10 +974,54 @@ async def test_keepalive_only_stream_times_out_and_retries_to_success(monkeypatc
         "~x-ai/grok-latest",
         [{"role": "user", "content": "q"}],
         timeout=2.0,
-        stall_timeout=0.05,
+        stall_timeout=5.0,
+        first_token_timeout=0.05,
     )
     assert isinstance(result, dict)
     assert result["content"] == "recovered"
+    assert result["attempts"] == 2
+    assert result["latency_seconds"] < 1.0
+
+
+async def test_configured_first_token_timeout_shorter_than_stall_timeout_is_honored(
+    monkeypatch,
+):
+    import asyncio
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+    monkeypatch.setattr(openrouter, "OPENROUTER_FIRST_TOKEN_TIMEOUT", 0.05)
+    attempts = 0
+
+    class KeepaliveOnlyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(50):
+                yield b": OPENROUTER PROCESSING\n\n"
+                await asyncio.sleep(0.015)
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(200, stream=KeepaliveOnlyStream())
+        return _sse_response(
+            {"choices": [{"delta": {"content": "fast-retry"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    result = await openrouter.query_model(
+        "~x-ai/grok-latest",
+        [{"role": "user", "content": "q"}],
+        timeout=2.0,
+        stall_timeout=5.0,
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "fast-retry"
     assert result["attempts"] == 2
     assert result["latency_seconds"] < 1.0
 

@@ -162,11 +162,7 @@ async def _query_model(
     first_progress_limit = (
         first_token_timeout
         if first_token_timeout is not None
-        else (
-            max(stall_timeout, OPENROUTER_FIRST_TOKEN_TIMEOUT)
-            if stall_timeout >= OPENROUTER_STALL_TIMEOUT
-            else stall_timeout
-        )
+        else OPENROUTER_FIRST_TOKEN_TIMEOUT
     )
 
     async def _safe_on_delta(chunk: str) -> None:
