@@ -1,6 +1,8 @@
 """Unit tests for the SQLite-backed RunManager and live pub-sub."""
 
 import asyncio
+import os
+import stat
 
 import pytest
 
@@ -268,3 +270,41 @@ async def test_subscriber_aclose_clears_subscribers_and_delete_closes_live(
     assert items == []
     assert isolated_manager._subscribers == {}
     assert isolated_manager.get_run(run_id_2) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions only")
+def test_run_manager_restricts_sqlite_and_sidecar_permissions(monkeypatch, tmp_path):
+    fresh_dir = tmp_path / "fresh"
+    monkeypatch.setattr(storage, "DATA_DIR", str(fresh_dir))
+    fresh_manager = RunManager()
+    try:
+        run_id = fresh_manager.create_run("conv-fresh", "council", "peer")
+        fresh_manager.publish_event(run_id, {"type": "run_started"})
+        fresh_db = fresh_dir / "runs.db"
+        assert stat.S_IMODE(fresh_db.stat().st_mode) == 0o600
+        for suffix in ("-wal", "-shm"):
+            sidecar = fresh_dir / f"runs.db{suffix}"
+            if sidecar.exists():
+                assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+    finally:
+        fresh_manager.reset()
+
+    existing_dir = tmp_path / "existing"
+    existing_dir.mkdir(parents=True, exist_ok=True)
+    existing_db = existing_dir / "runs.db"
+    existing_db.write_bytes(b"")
+    os.chmod(existing_db, 0o644)
+    assert stat.S_IMODE(existing_db.stat().st_mode) == 0o644
+
+    monkeypatch.setattr(storage, "DATA_DIR", str(existing_dir))
+    existing_manager = RunManager()
+    try:
+        run_id = existing_manager.create_run("conv-existing", "council", "peer")
+        existing_manager.publish_event(run_id, {"type": "run_started"})
+        assert stat.S_IMODE(existing_db.stat().st_mode) == 0o600
+        for suffix in ("-wal", "-shm"):
+            sidecar = existing_dir / f"runs.db{suffix}"
+            if sidecar.exists():
+                assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+    finally:
+        existing_manager.reset()

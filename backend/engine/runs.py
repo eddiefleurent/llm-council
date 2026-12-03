@@ -117,7 +117,18 @@ class RunManager:
             self._conn_path = None
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(target_path), check_same_thread=False)
+        path_str = str(target_path)
+        restrict_posix_perms = (
+            os.name == "posix"
+            and path_str != ":memory:"
+            and not path_str.startswith("file:")
+        )
+        if restrict_posix_perms:
+            fd = os.open(target_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            os.chmod(target_path, 0o600)
+
+        conn = sqlite3.connect(path_str, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -150,6 +161,11 @@ class RunManager:
             """
         )
         conn.commit()
+        if restrict_posix_perms:
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{path_str}{suffix}")
+                if sidecar.exists():
+                    os.chmod(sidecar, 0o600)
         self._conn = conn
         self._conn_path = target_path
         return conn

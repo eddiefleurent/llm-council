@@ -574,7 +574,10 @@ async def stage3_synthesize_final(
                 await _flush()
 
         async def _on_reset() -> None:
-            await _flush()
+            nonlocal buffer_chars, last_flush
+            delta_buffer.clear()
+            buffer_chars = 0
+            last_flush = None
             await on_event({"type": "stage3_reset"})
 
         _flush_deltas = _flush

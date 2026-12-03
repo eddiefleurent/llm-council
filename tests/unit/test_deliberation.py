@@ -923,6 +923,11 @@ async def test_stage3_coalesces_deltas_and_forwards_stage3_reset(
     assert errors == []
     assert stage3["response"] == "xxxxxxxxxx"
     reset_idx = next(i for i, e in enumerate(events) if e["type"] == "stage3_reset")
+    before_reset = [
+        e["delta"] for e in events[:reset_idx] if e["type"] == "stage3_delta"
+    ]
+    assert "".join(before_reset) == "bad-1 "
+    assert all("bad-2" not in delta for delta in before_reset)
     after_reset = [
         e["delta"] for e in events[reset_idx + 1 :] if e["type"] == "stage3_delta"
     ]
