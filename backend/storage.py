@@ -76,7 +76,7 @@ def _safe_open_write(conversation_id: str):
     return open(fullpath, "w")
 
 
-def _safe_path_exists(conversation_id: str) -> bool:
+def conversation_exists(conversation_id: str) -> bool:
     """
     Safely check if a conversation file exists with path validation.
 
@@ -144,7 +144,7 @@ def get_conversation(conversation_id: str) -> dict[str, Any] | None:
     Returns:
         Conversation dict or None if not found
     """
-    if not _safe_path_exists(conversation_id):
+    if not conversation_exists(conversation_id):
         return None
 
     with _safe_open_read(conversation_id) as f:
@@ -419,7 +419,7 @@ def delete_conversation(conversation_id: str) -> bool:
     Returns:
         True if deleted, False if the conversation did not exist.
     """
-    if not _safe_path_exists(conversation_id):
+    if not conversation_exists(conversation_id):
         return False
 
     path = _get_safe_path(conversation_id)

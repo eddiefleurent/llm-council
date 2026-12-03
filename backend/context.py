@@ -176,6 +176,11 @@ async def build_context_messages(
     Summary generation is bounded separately to 60 seconds. If compression fails
     to fit, fail explicitly instead of silently discarding user constraints.
     """
+    current = {"role": "user", "content": current_query}
+    if estimate_tokens(current_query) > max_context_tokens:
+        raise ContextBudgetError(
+            "Current input exceeds context budget; shorten the input or attachment."
+        )
     formatted = [
         {
             "role": msg["role"],
@@ -187,7 +192,6 @@ async def build_context_messages(
         }
         for msg in conversation_messages
     ]
-    current = {"role": "user", "content": current_query}
     if (
         sum(estimate_tokens(m["content"]) for m in [*formatted, current])
         <= max_context_tokens

@@ -77,7 +77,13 @@ test('composer locks while a conversation mutation is in flight', async ({ page 
   await expect(page.getByPlaceholder('Ask your question...')).toBeVisible();
 });
 
-test('partial bulk deletion keeps remaining conversations visible', async ({ page }) => {
+for (const refreshFails of [false, true]) {
+  test(`partial bulk deletion keeps remaining conversations visible (refresh fails: ${refreshFails})`,
+    ({ page }) => assertPartialBulkDeletion(page, refreshFails)
+  );
+}
+
+async function assertPartialBulkDeletion(page, refreshFails) {
   const remainingConversation = {
     ...CONVERSATION,
     id: 'conv-delete-failure',
@@ -91,6 +97,9 @@ test('partial bulk deletion keeps remaining conversations visible', async ({ pag
     const method = request.method();
 
     if (path === '/api/conversations' && method === 'GET') {
+      if (partialDeleteRequested && refreshFails) {
+        return json(route, { detail: 'Could not reload conversations' }, 500);
+      }
       const conversations = partialDeleteRequested
         ? [
             {
@@ -148,7 +157,8 @@ test('partial bulk deletion keeps remaining conversations visible', async ({ pag
   await expect(
     page.getByText('Conversation That Remains', { exact: true })
   ).toBeVisible();
+  await expect(page.getByText('Mutable Conversation', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('alert')).toContainText(
     'Could not delete conv-delete-failure. They remain in the conversation list.'
   );
-});
+}

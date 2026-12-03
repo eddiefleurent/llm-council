@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -185,6 +186,32 @@ async def test_bulk_delete_preserves_runs_for_conversations_that_remain(
     ]
 
 
+async def test_delete_retry_cleans_runs_hidden_after_database_failure(app_client):
+    conversation_id = "conv-delete-retry"
+    storage.create_conversation(conversation_id)
+    run_id = run_manager.create_run(conversation_id, "council")
+    run_manager.complete_run(run_id, "complete", result={"text": "saved answer"})
+    with run_manager._lock, run_manager._get_connection() as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_run_delete BEFORE DELETE ON runs
+            BEGIN SELECT RAISE(ABORT, 'test deletion failure'); END
+        """)
+
+    with pytest.raises(sqlite3.IntegrityError, match="test deletion failure"):
+        await app_client.delete(f"/api/conversations/{conversation_id}")
+
+    assert not storage.conversation_exists(conversation_id)
+    assert run_manager.get_run(run_id) is not None
+    assert (await app_client.get(f"/api/runs/{run_id}")).status_code == 404
+    assert (await app_client.get(f"/api/runs/{run_id}/events")).status_code == 404
+
+    with run_manager._lock, run_manager._get_connection() as conn:
+        conn.execute("DROP TRIGGER fail_run_delete")
+    response = await app_client.delete(f"/api/conversations/{conversation_id}")
+    assert response.status_code == 404
+    assert run_manager.get_run(run_id) is None
+
+
 async def test_stream_generation_blocks_conversation_deletion(monkeypatch, app_client):
     storage.create_conversation("stream")
     release_worker = asyncio.Event()
@@ -321,18 +348,23 @@ async def test_run_endpoints_replay_with_after_seq_and_last_event_id(
     )
     assert bad_seq.status_code == 400
 
-    for bad_val in ("99999999999999999999", "1_000", "-1"):
+    for bad_val in ("9" * 5000, "99999999999999999999", "1_000", "-1"):
         resp_hdr = await app_client.get(
             f"/api/runs/{run_id}/events",
             headers={"Last-Event-ID": bad_val},
         )
         assert resp_hdr.status_code == 400
-    for bad_val in ("99999999999999999999", "1_000", "-1", "²"):
+    for bad_val in ("9" * 5000, "99999999999999999999", "1_000", "-1", "²"):
         resp_q = await app_client.get(
             f"/api/runs/{run_id}/events",
             params={"after_seq": bad_val},
         )
         assert resp_q.status_code == 400
+    padded_cursor = await app_client.get(
+        f"/api/runs/{run_id}/events", params={"after_seq": "0" * 5000 + str(mid_seq)}
+    )
+    assert padded_cursor.status_code == 200
+    assert _parse_sse_frames(padded_cursor.text) == frames[2:]
 
 
 async def test_error_event_and_failed_run_status_are_persisted_together(app_client):
@@ -483,7 +515,11 @@ async def test_lifespan_startup_fails_stale_running_runs_and_reattach_terminates
         )
         assert resp.status_code == 200
         frames = _parse_sse_frames(resp.text)
-        assert [event["type"] for _, event in frames] == ["run_started"]
+        assert [event["type"] for _, event in frames] == ["run_started", "error"]
+        assert frames[-1] == (
+            run["last_seq"],
+            {"type": "error", "message": "Server restarted"},
+        )
 
 
 async def test_sse_route_emits_ping_on_keepalive(monkeypatch, app_client):

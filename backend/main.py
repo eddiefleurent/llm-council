@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from typing import Any, Literal
 
 from anyio import to_thread
@@ -511,8 +511,8 @@ async def delete_conversation(conversation_id: str):
             deleted = storage.delete_conversation(conversation_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
-        if deleted:
-            run_manager.delete_runs_for_conversation(conversation_id)
+        # A previous attempt may have removed the file before SQLite failed.
+        run_manager.delete_runs_for_conversation(conversation_id)
 
     if not deleted:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -874,9 +874,8 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
 
     try:
         run_id = run_manager.create_run(
-            conversation_id, request.mode, request.review_mode
+            conversation_id, request.mode, request.review_mode, publish_started=True
         )
-        run_manager.publish_event(run_id, {"type": "run_started", "run_id": run_id})
         event_sink = _RunEventSink(run_id)
 
         if request.mode == "chairman":
@@ -940,13 +939,17 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
         raise
 
 
+def _get_visible_run(run_id: str) -> dict[str, Any]:
+    run = run_manager.get_run(run_id)
+    if run is None or not storage.conversation_exists(run["conversation_id"]):
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
 @app.get("/api/runs/{run_id}")
 async def get_run_status(run_id: str):
     """Get status, metadata, last_seq, and result for a run."""
-    run = run_manager.get_run(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return run
+    return _get_visible_run(run_id)
 
 
 _MAX_SQLITE_INT64 = (2**63) - 1
@@ -957,6 +960,9 @@ def _parse_seq_param(raw: str, label: str) -> int:
     value = raw.strip()
     if not value or not value.isascii() or not value.isdigit():
         raise HTTPException(status_code=400, detail=f"Invalid {label}")
+    value = value.lstrip("0") or "0"
+    if len(value) > 19:
+        raise HTTPException(status_code=400, detail=f"{label} out of range")
     parsed = int(value)
     if parsed > _MAX_SQLITE_INT64:
         raise HTTPException(status_code=400, detail=f"{label} out of range")
@@ -970,9 +976,7 @@ async def stream_run_events(
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
 ):
     """Replay missed events and stream live SSE updates for a run."""
-    run = run_manager.get_run(run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail="Run not found")
+    _get_visible_run(run_id)
 
     if after_seq is not None:
         start_seq = _parse_seq_param(after_seq, "after_seq")
@@ -982,11 +986,14 @@ async def stream_run_events(
         start_seq = 0
 
     async def event_generator():
-        async for seq, event in run_manager.stream_events(run_id, after_seq=start_seq):
-            if event is None:
-                yield ": ping\n\n"
-            else:
-                yield _serialize_sse_event(event, seq=seq)
+        async with aclosing(
+            run_manager.stream_events(run_id, after_seq=start_seq)
+        ) as events:
+            async for seq, event in events:
+                if event is None:
+                    yield ": ping\n\n"
+                else:
+                    yield _serialize_sse_event(event, seq=seq)
 
     return StreamingResponse(
         event_generator(),
@@ -1013,42 +1020,37 @@ class _RunEventSink:
         self.result: dict[str, Any] | None = None
 
     async def put(self, event: dict[str, Any] | None) -> None:
+        if self.completed:
+            return
         if event is None:
-            if not self.completed:
-                run_manager.complete_run(
-                    self.run_id,
-                    "failed",
-                    error="Generation ended without completion",
-                )
-                self.completed = True
+            self.fail("Generation ended without completion")
             return
 
         event_type = event.get("type")
         if event_type == "complete":
-            if not self.completed:
-                run_manager.complete_run(
-                    self.run_id,
-                    "complete",
-                    result=self.result,
-                    terminal_event=event,
-                )
-                self.completed = True
+            run_manager.complete_run(
+                self.run_id,
+                "complete",
+                result=self.result,
+                terminal_event=event,
+            )
+            self.completed = True
             return
 
         if event_type == "error":
-            if not self.completed:
-                run_manager.complete_run(
-                    self.run_id,
-                    "failed",
-                    error=event.get("message") or "Generation failed",
-                    terminal_event=event,
-                )
-                self.completed = True
-            else:
-                run_manager.publish_event(self.run_id, event)
+            self.fail(event.get("message") or "Generation failed")
             return
 
         run_manager.publish_event(self.run_id, event)
+
+    def fail(self, message: str) -> None:
+        run_manager.complete_run(
+            self.run_id,
+            "failed",
+            error=message,
+            terminal_event={"type": "error", "message": message},
+        )
+        self.completed = True
 
 
 def _serialize_sse_event(event: dict[str, Any], seq: int | None = None) -> str:
@@ -1077,13 +1079,11 @@ def _attach_active_generation_cleanup(
                 "Generation cancelled" if task.cancelled() else "Generation failed"
             )
             try:
-                run_manager.complete_run(run_sink.run_id, "failed", error=error_msg)
+                run_sink.fail(error_msg)
             except Exception:
                 logger.exception(
                     "Failed to persist terminal state for run %s", run_sink.run_id
                 )
-            else:
-                run_sink.completed = True
 
         async def _cleanup():
             async with generations_lock:
@@ -1128,11 +1128,12 @@ async def _stream_run_events(
 ):
     """Yield SSE events from RunManager while worker runs in background."""
     try:
-        async for seq, event in run_manager.stream_events(run_id, after_seq=0):
-            if event is None:
-                yield ": ping\n\n"
-            else:
-                yield _serialize_sse_event(event, seq=seq)
+        async with aclosing(run_manager.stream_events(run_id)) as events:
+            async for seq, event in events:
+                if event is None:
+                    yield ": ping\n\n"
+                else:
+                    yield _serialize_sse_event(event, seq=seq)
     except asyncio.CancelledError:
         logger.info(
             "Client disconnected from %s stream for conversation %s; "

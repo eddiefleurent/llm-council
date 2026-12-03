@@ -9,9 +9,10 @@ import os
 import sqlite3
 import threading
 import uuid
-from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections import defaultdict, deque
+from collections.abc import AsyncGenerator
 from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -37,55 +38,51 @@ def _resolve_db_path() -> Path:
     return Path(storage.DATA_DIR) / "runs.db"
 
 
-def _deliver_to_subscriber(
-    queue: asyncio.Queue[tuple[int, dict[str, Any]] | None],
-    item: tuple[int, dict[str, Any]] | None,
-) -> bool:
-    """Enqueue an item for a subscriber; clear and close on overflow."""
-    if item is None:
-        # Closing must not evict an unread event if a queue has no free slot.
-        with suppress(asyncio.QueueFull):
-            queue.put_nowait(None)
-        return False
-    if queue.qsize() >= _MAX_SUBSCRIBER_QUEUE_SIZE:
-        while True:
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-        with suppress(asyncio.QueueFull):
-            queue.put_nowait(None)
-        return False
-    try:
-        queue.put_nowait(item)
+def _insert_event(
+    conn: sqlite3.Connection, run_id: str, event: dict[str, Any], now: str
+) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            run_id,
+            str(event.get("type", "message")),
+            json.dumps(event, ensure_ascii=False),
+            now,
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+@dataclass(eq=False)
+class _Subscription:
+    """Buffer events under the manager lock and wake the owning loop."""
+
+    loop: asyncio.AbstractEventLoop
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    events: deque[tuple[int, dict[str, Any]]] = field(default_factory=deque)
+    closed: bool = False
+
+    def _wake(self) -> None:
+        with suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self.ready.set)
+
+    def append(self, item: tuple[int, dict[str, Any]]) -> bool:
+        if len(self.events) >= _MAX_SUBSCRIBER_QUEUE_SIZE or self.loop.is_closed():
+            self.events.clear()
+            self.close()
+            return False
+        if not self.events:
+            self._wake()
+        self.events.append(item)
         return True
-    except asyncio.QueueFull:
-        while True:
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-        with suppress(asyncio.QueueFull):
-            queue.put_nowait(None)
-        return False
 
-
-def _enqueue(
-    sub_loop: asyncio.AbstractEventLoop,
-    queue: asyncio.Queue[tuple[int, dict[str, Any]] | None],
-    item: tuple[int, dict[str, Any]] | None,
-) -> bool:
-    try:
-        running_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        running_loop = None
-
-    if running_loop is sub_loop:
-        return _deliver_to_subscriber(queue, item)
-
-    with suppress(RuntimeError):
-        sub_loop.call_soon_threadsafe(_deliver_to_subscriber, queue, item)
-    return item is not None
+    def close(self) -> None:
+        self.closed = True
+        if not self.events:
+            self._wake()
 
 
 class RunManager:
@@ -95,15 +92,7 @@ class RunManager:
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._conn_path: Path | None = None
-        self._subscribers: dict[
-            str,
-            list[
-                tuple[
-                    asyncio.AbstractEventLoop,
-                    asyncio.Queue[tuple[int, dict[str, Any]] | None],
-                ]
-            ],
-        ] = defaultdict(list)
+        self._subscribers: dict[str, list[_Subscription]] = defaultdict(list)
 
     def _get_connection(self) -> sqlite3.Connection:
         target_path = _resolve_db_path()
@@ -117,16 +106,18 @@ class RunManager:
             self._conn_path = None
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        path_str = str(target_path)
-        restrict_posix_perms = (
-            os.name == "posix"
-            and path_str != ":memory:"
-            and not path_str.startswith("file:")
-        )
+        in_memory = str(target_path) == ":memory:"
+        path_str = ":memory:" if in_memory else str(target_path.resolve())
+        restrict_posix_perms = os.name == "posix" and not in_memory
         if restrict_posix_perms:
-            fd = os.open(target_path, os.O_CREAT | os.O_RDWR, 0o600)
-            os.close(fd)
-            os.chmod(target_path, 0o600)
+            fd = os.open(path_str, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            for suffix in ("-wal", "-shm", "-journal"):
+                with suppress(FileNotFoundError):
+                    os.chmod(f"{path_str}{suffix}", 0o600)
 
         conn = sqlite3.connect(path_str, check_same_thread=False)
         conn.row_factory = sqlite3.Row
@@ -161,11 +152,6 @@ class RunManager:
             """
         )
         conn.commit()
-        if restrict_posix_perms:
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(f"{path_str}{suffix}")
-                if sidecar.exists():
-                    os.chmod(sidecar, 0o600)
         self._conn = conn
         self._conn_path = target_path
         return conn
@@ -174,8 +160,8 @@ class RunManager:
         """Close the SQLite connection and clear any live subscribers."""
         with self._lock:
             for subs in self._subscribers.values():
-                for sub_loop, queue in subs:
-                    _enqueue(sub_loop, queue, None)
+                for sub in subs:
+                    sub.close()
             self._subscribers.clear()
             if self._conn is not None:
                 with suppress(Exception):
@@ -184,13 +170,17 @@ class RunManager:
                 self._conn_path = None
 
     def create_run(
-        self, conversation_id: str, mode: str, review_mode: str = "peer"
+        self,
+        conversation_id: str,
+        mode: str,
+        review_mode: str = "peer",
+        *,
+        publish_started: bool = False,
     ) -> str:
         """Create and persist a new run in running state."""
         run_id = str(uuid.uuid4())
         now = _utc_now()
-        with self._lock:
-            conn = self._get_connection()
+        with self._lock, self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -201,41 +191,28 @@ class RunManager:
                 """,
                 (run_id, conversation_id, mode, review_mode, "running", now, now),
             )
-            conn.commit()
+            if publish_started:
+                _insert_event(
+                    conn, run_id, {"type": "run_started", "run_id": run_id}, now
+                )
         return run_id
 
     def publish_event(self, run_id: str, event: dict[str, Any]) -> int:
         """Persist an ordered event and fan out to live subscribers."""
         now = _utc_now()
-        event_type = str(event.get("type", "message"))
-        payload_json = json.dumps(event, ensure_ascii=False)
         with self._lock:
-            conn = self._get_connection()
-            cursor = conn.execute(
-                """
-                INSERT INTO run_events (run_id, event_type, payload_json, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (run_id, event_type, payload_json, now),
-            )
-            seq = int(cursor.lastrowid or 0)
-            conn.execute(
-                "UPDATE runs SET updated_at = ? WHERE id = ?",
-                (now, run_id),
-            )
-            conn.commit()
+            with self._get_connection() as conn:
+                updated = conn.execute(
+                    "UPDATE runs SET updated_at = ? WHERE id = ? AND status = 'running'",
+                    (now, run_id),
+                )
+                if not updated.rowcount:
+                    raise ValueError("Events can only be published for running runs")
+                seq = _insert_event(conn, run_id, event, now)
             subs = self._subscribers.get(run_id)
             if subs:
-                kept: list[
-                    tuple[
-                        asyncio.AbstractEventLoop,
-                        asyncio.Queue[tuple[int, dict[str, Any]] | None],
-                    ]
-                ] = []
                 item = (seq, copy.deepcopy(event))
-                for sub_loop, queue in subs:
-                    if _enqueue(sub_loop, queue, item):
-                        kept.append((sub_loop, queue))
+                kept = [sub for sub in subs if sub.append(item)]
                 if kept:
                     self._subscribers[run_id] = kept
                 else:
@@ -246,27 +223,27 @@ class RunManager:
         """Mark any orphaned running runs as failed (e.g. after server restart)."""
         now = _utc_now()
         with self._lock:
-            conn = self._get_connection()
-            rows = conn.execute(
-                "SELECT id FROM runs WHERE status = 'running'"
-            ).fetchall()
-            if not rows:
-                return 0
-            run_ids = [row["id"] for row in rows]
-            conn.execute(
-                """
-                UPDATE runs
-                SET status = 'failed', updated_at = ?, error = COALESCE(error, ?)
-                WHERE status = 'running'
-                """,
-                (now, reason),
-            )
-            conn.commit()
-            for rid in run_ids:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = 'failed', updated_at = ?, error = COALESCE(error, ?)
+                    WHERE status = 'running'
+                    RETURNING id, error
+                    """,
+                    (now, reason),
+                ).fetchall()
+                events = {}
+                for row in rows:
+                    rid = row["id"]
+                    event = {"type": "error", "message": row["error"]}
+                    events[rid] = (_insert_event(conn, rid, event, now), event)
+            for rid, item in events.items():
                 subs = self._subscribers.pop(rid, [])
-                for sub_loop, queue in subs:
-                    _enqueue(sub_loop, queue, None)
-            return len(run_ids)
+                for sub in subs:
+                    sub.append(item)
+                    sub.close()
+            return len(events)
 
     def complete_run(
         self,
@@ -284,40 +261,28 @@ class RunManager:
             json.dumps(result, ensure_ascii=False) if result is not None else None
         )
         with self._lock:
-            conn = self._get_connection()
-            conn.execute(
-                """
-                UPDATE runs
-                SET status = ?, updated_at = ?, error = ?, result_json = ?
-                WHERE id = ?
-                """,
-                (status, now, error, result_json, run_id),
-            )
-            event_seq: int | None = None
-            if terminal_event is not None:
-                cursor = conn.execute(
+            with self._get_connection() as conn:
+                updated = conn.execute(
                     """
-                    INSERT INTO run_events (run_id, event_type, payload_json, created_at)
-                    VALUES (?, ?, ?, ?)
+                    UPDATE runs
+                    SET status = ?, updated_at = ?, error = ?, result_json = ?
+                    WHERE id = ? AND status = 'running'
                     """,
-                    (
-                        run_id,
-                        str(terminal_event.get("type", "message")),
-                        json.dumps(terminal_event, ensure_ascii=False),
-                        now,
-                    ),
+                    (status, now, error, result_json, run_id),
                 )
-                event_seq = int(cursor.lastrowid or 0)
-            conn.commit()
-            subs = self._subscribers.pop(run_id, [])
-            for sub_loop, queue in subs:
-                if terminal_event is not None and event_seq is not None:
-                    _enqueue(
-                        sub_loop,
-                        queue,
-                        (event_seq, copy.deepcopy(terminal_event)),
+                if not updated.rowcount:
+                    return
+                terminal_item = None
+                if terminal_event is not None:
+                    terminal_item = (
+                        _insert_event(conn, run_id, terminal_event, now),
+                        copy.deepcopy(terminal_event),
                     )
-                _enqueue(sub_loop, queue, None)
+            subs = self._subscribers.pop(run_id, [])
+            for sub in subs:
+                if terminal_item is not None:
+                    sub.append(terminal_item)
+                sub.close()
 
     def _row_to_run_dict(
         self, conn: sqlite3.Connection, row: sqlite3.Row
@@ -385,17 +350,10 @@ class RunManager:
         after_seq: int = 0,
         *,
         keepalive_interval: float = _STREAM_KEEPALIVE_SECONDS,
-    ) -> AsyncIterator[tuple[int, dict[str, Any]] | tuple[None, None]]:
+    ) -> AsyncGenerator[tuple[int, dict[str, Any]] | tuple[None, None]]:
         """Replay persisted events after `after_seq`, then stream live events."""
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[tuple[int, dict[str, Any]] | None] | None = None
-        subscription: (
-            tuple[
-                asyncio.AbstractEventLoop,
-                asyncio.Queue[tuple[int, dict[str, Any]] | None],
-            ]
-            | None
-        ) = None
+        subscription = None
 
         with self._lock:
             conn = self._get_connection()
@@ -417,9 +375,7 @@ class RunManager:
                 (int(row["seq"]), json.loads(row["payload_json"])) for row in rows
             ]
             if run_row["status"] not in _TERMINAL_STATUSES:
-                # Keep one slot beyond the event limit for the close marker.
-                queue = asyncio.Queue(maxsize=_MAX_SUBSCRIBER_QUEUE_SIZE + 1)
-                subscription = (loop, queue)
+                subscription = _Subscription(loop)
                 self._subscribers[run_id].append(subscription)
 
         last_yielded_seq = after_seq
@@ -428,13 +384,28 @@ class RunManager:
                 last_yielded_seq = seq
                 yield seq, payload
 
-            if queue is None:
+            if subscription is None:
                 return
 
             while True:
+                with self._lock:
+                    if subscription.events:
+                        item = subscription.events.popleft()
+                    elif subscription.closed:
+                        break
+                    else:
+                        subscription.ready.clear()
+                        item = None
+                if item is not None:
+                    seq, payload = item
+                    if seq > last_yielded_seq:
+                        last_yielded_seq = seq
+                        yield seq, payload
+                    continue
+
                 try:
-                    item = await asyncio.wait_for(
-                        queue.get(), timeout=keepalive_interval
+                    await asyncio.wait_for(
+                        subscription.ready.wait(), keepalive_interval
                     )
                 except TimeoutError:
                     with self._lock:
@@ -472,13 +443,6 @@ class RunManager:
                         break
                     yield None, None
                     continue
-                if item is None:
-                    break
-                seq, payload = item
-                if seq <= last_yielded_seq:
-                    continue
-                last_yielded_seq = seq
-                yield seq, payload
         finally:
             if subscription is not None:
                 with self._lock:
@@ -491,32 +455,30 @@ class RunManager:
     def delete_runs_for_conversation(self, conversation_id: str) -> None:
         """Delete all persisted runs and events for a conversation."""
         with self._lock:
-            conn = self._get_connection()
-            run_rows = conn.execute(
-                "SELECT id FROM runs WHERE conversation_id = ?", (conversation_id,)
-            ).fetchall()
-            run_ids = [row["id"] for row in run_rows]
-            for rid in run_ids:
-                subs = self._subscribers.pop(rid, [])
-                for sub_loop, queue in subs:
-                    _enqueue(sub_loop, queue, None)
-                conn.execute("DELETE FROM run_events WHERE run_id = ?", (rid,))
-            conn.execute(
-                "DELETE FROM runs WHERE conversation_id = ?", (conversation_id,)
-            )
-            conn.commit()
+            with self._get_connection() as conn:
+                conn.execute(
+                    "DELETE FROM run_events WHERE run_id IN "
+                    "(SELECT id FROM runs WHERE conversation_id = ?)",
+                    (conversation_id,),
+                )
+                rows = conn.execute(
+                    "DELETE FROM runs WHERE conversation_id = ? RETURNING id",
+                    (conversation_id,),
+                ).fetchall()
+            for row in rows:
+                for sub in self._subscribers.pop(row["id"], []):
+                    sub.close()
 
     def delete_all_runs(self) -> None:
         """Delete all persisted runs and events."""
         with self._lock:
+            with self._get_connection() as conn:
+                conn.execute("DELETE FROM run_events")
+                conn.execute("DELETE FROM runs")
             for subs in self._subscribers.values():
-                for sub_loop, queue in subs:
-                    _enqueue(sub_loop, queue, None)
+                for sub in subs:
+                    sub.close()
             self._subscribers.clear()
-            conn = self._get_connection()
-            conn.execute("DELETE FROM run_events")
-            conn.execute("DELETE FROM runs")
-            conn.commit()
 
 
 run_manager = RunManager()

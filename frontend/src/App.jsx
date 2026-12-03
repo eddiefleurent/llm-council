@@ -201,25 +201,30 @@ function App() {
     try {
       const result = await api.deleteAllConversations();
       if (result.status === 'partial') {
-        const remaining = await api.listConversations();
-        setConversations(remaining);
-        const currentConversationRemains = remaining.some(
-          (conversation) => conversation.id === currentConversationId
+        const deletedIds = new Set(result.deleted_conversation_ids);
+        setConversations((previous) =>
+          previous.filter((conversation) => !deletedIds.has(conversation.id))
         );
-        if (!currentConversationRemains) {
+        if (deletedIds.has(localStorage.getItem('lastConversationId'))) {
+          localStorage.removeItem('lastConversationId');
+        }
+        const selectedId = currentConversationIdRef.current;
+        const selectedConversationDeleted = deletedIds.has(selectedId);
+        if (selectedConversationDeleted) {
           resetToDraftConversation();
         }
         const failedIds = result.failed_conversations
           .map(({ conversation_id }) => conversation_id)
           .join(', ');
         setSendError({
-          conversationId: currentConversationRemains ? currentConversationId : null,
+          conversationId: selectedConversationDeleted ? null : selectedId,
           message: `Could not delete ${failedIds}. They remain in the conversation list.`,
         });
+        await loadConversations();
         return;
       }
       setConversations([]);
-      setCurrentConversationId(null);
+      localStorage.removeItem('lastConversationId');
       resetToDraftConversation();
     } catch (error) {
       console.error('Failed to clear conversations:', error);

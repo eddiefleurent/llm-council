@@ -94,6 +94,21 @@ async def test_context_budget_does_not_silently_drop_failed_summary(monkeypatch)
         )
 
 
+async def test_over_budget_current_input_skips_history_summarization(monkeypatch):
+    async def summarize(_messages):
+        pytest.fail("Summarizing history cannot make the current input fit")
+
+    monkeypatch.setattr("backend.context.summarize_older_messages", summarize)
+    with pytest.raises(
+        ContextBudgetError, match="Current input exceeds context budget"
+    ):
+        await build_context_messages(
+            [{"role": "user", "content": "history"}],
+            "x" * 400,
+            max_context_tokens=100,
+        )
+
+
 def test_estimate_tokens_is_utf8_aware():
     ascii_tokens = estimate_tokens("abcd" * 100)
     assert 100 <= ascii_tokens <= 150

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import sys
 import time
 from collections import Counter, defaultdict
@@ -32,6 +33,8 @@ from ..reviews import (
     review_schema,
 )
 
+logger = logging.getLogger(__name__)
+
 STAGE2_RUBRIC = """- Correctness/Factuality (weight 40%): Is the response accurate and free of clear errors?
 - Completeness (weight 25%): Does it cover key parts of the question and constraints?
 - Reasoning quality (weight 20%): Is the logic coherent, non-contradictory, and well-justified?
@@ -54,7 +57,7 @@ def _resolve_max_tokens(
     available = context_limit - estimated_input
     if available <= 0:
         return default_max
-    return min(default_max, max(1024, available))
+    return min(default_max, available)
 
 
 def _normalize_council_models(council_models: list[str] | None) -> list[str]:
@@ -195,11 +198,10 @@ async def stage1_collect_responses(
                 if on_event is not None:
                     await on_event({"type": "stage1_model_error", "error": error_dict})
     finally:
-        pending = [task for task in tasks if not task.done()]
-        if pending:
-            for task in pending:
+        for task in tasks:
+            if not task.done():
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     stage1_results = [r for r in ordered_results if r is not None]
     stage1_errors = [e for e in ordered_errors if e is not None]
@@ -360,11 +362,10 @@ async def stage2_collect_rankings(
                 if on_event is not None:
                     await on_event({"type": "stage2_model_error", "error": error})
     finally:
-        pending = [task for task in tasks if not task.done()]
-        if pending:
-            for task in pending:
+        for task in tasks:
+            if not task.done():
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     results = [r for r in ordered_results if r is not None]
     errors = [e for e in ordered_errors if e is not None]
@@ -521,7 +522,7 @@ async def stage3_synthesize_final(
         "Candidate answers:\n"
         + candidate_payload(stage1_results, labels)
         + "\nIndependent reviews (may be incomplete):\n"
-        + json.dumps(reviews)
+        + json.dumps(reviews, ensure_ascii=False)
         + ranking_summary
     )
     if rebuttals:
@@ -546,11 +547,30 @@ async def stage3_synthesize_final(
         "max_tokens": max_tokens,
         "context_limit": limit,
     }
-    _flush_deltas: Callable[[], Awaitable[None]] | None = None
-    if on_event is not None:
+
+    async def _query_with_deltas(
+        emit: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> dict[str, Any] | ModelQueryError:
         delta_buffer: list[str] = []
         buffer_chars = 0
         last_flush: float | None = None
+        loop = asyncio.get_running_loop()
+        emit_lock = asyncio.Lock()
+        flush_task: asyncio.Task[None] | None = None
+
+        async def _emit(event: dict[str, Any]) -> None:
+            try:
+                await emit(event)
+            except Exception:
+                logger.exception(
+                    "Failed to emit %s for %s", event["type"], chairman_model
+                )
+
+        def _cancel_timer() -> None:
+            nonlocal flush_task
+            if flush_task is not None:
+                flush_task.cancel()
+                flush_task = None
 
         async def _flush() -> None:
             nonlocal buffer_chars, last_flush
@@ -559,34 +579,61 @@ async def stage3_synthesize_final(
             joined = "".join(delta_buffer)
             delta_buffer.clear()
             buffer_chars = 0
-            last_flush = time.monotonic()
-            await on_event({"type": "stage3_delta", "delta": joined})
+            last_flush = loop.time()
+            await _emit({"type": "stage3_delta", "delta": joined})
+
+        async def _flush_after(delay: float) -> None:
+            await asyncio.sleep(delay)
+            async with emit_lock:
+                await _flush()
 
         async def _on_delta(chunk: str) -> None:
-            nonlocal buffer_chars
-            delta_buffer.append(chunk)
-            buffer_chars += len(chunk)
-            if (
-                buffer_chars >= 256
-                or last_flush is None
-                or (time.monotonic() - last_flush) >= 0.1
-            ):
-                await _flush()
+            nonlocal buffer_chars, flush_task
+            async with emit_lock:
+                delta_buffer.append(chunk)
+                buffer_chars += len(chunk)
+                delay = 0 if last_flush is None else last_flush + 0.1 - loop.time()
+                if buffer_chars >= 256 or delay <= 0:
+                    _cancel_timer()
+                    await _flush()
+                elif flush_task is None or flush_task.done():
+                    flush_task = asyncio.create_task(_flush_after(delay))
 
         async def _on_reset() -> None:
             nonlocal buffer_chars, last_flush
-            delta_buffer.clear()
-            buffer_chars = 0
-            last_flush = None
-            await on_event({"type": "stage3_reset"})
+            async with emit_lock:
+                _cancel_timer()
+                delta_buffer.clear()
+                buffer_chars = 0
+                if last_flush is not None:
+                    last_flush = None
+                    await _emit({"type": "stage3_reset"})
 
-        _flush_deltas = _flush
-        query_kwargs["on_delta"] = _on_delta
-        query_kwargs["on_reset"] = _on_reset
+        try:
+            result = await query_fn(
+                chairman_model,
+                messages,
+                on_delta=_on_delta,
+                on_reset=_on_reset,
+                **query_kwargs,
+            )
+            if isinstance(result, ModelQueryError):
+                await _on_reset()
+            else:
+                async with emit_lock:
+                    _cancel_timer()
+                    await _flush()
+            return result
+        finally:
+            if flush_task is not None:
+                flush_task.cancel()
+                await asyncio.gather(flush_task, return_exceptions=True)
 
-    response = await query_fn(chairman_model, messages, **query_kwargs)
-    if _flush_deltas is not None:
-        await _flush_deltas()
+    response = (
+        await _query_with_deltas(on_event)
+        if on_event is not None
+        else await query_fn(chairman_model, messages, **query_kwargs)
+    )
     if isinstance(response, ModelQueryError):
         error = response.to_dict()
         return {
@@ -1166,22 +1213,37 @@ async def run_full_council(
                                     }
                                 )
                             else:
+                                loop = asyncio.get_running_loop()
+                                rebuttal_deadline = loop.time() + rebuttal_budget
                                 await emit(
                                     {
                                         "type": "rebuttal_start",
                                         "candidates": top_labels,
                                     }
                                 )
-                                rebuttals, rebuttal_errors = await rebuttal_fn(
-                                    current,
-                                    state["stage1"],
-                                    state["stage2"],
-                                    mapping,
-                                    top_labels,
-                                    context=messages,
-                                    catalog=await catalog_for_run(),
-                                    rebuttal_timeout=min(call_timeout, rebuttal_budget),
-                                )
+                                try:
+                                    async with asyncio.timeout_at(rebuttal_deadline):
+                                        rebuttals, rebuttal_errors = await rebuttal_fn(
+                                            current,
+                                            state["stage1"],
+                                            state["stage2"],
+                                            mapping,
+                                            top_labels,
+                                            context=messages,
+                                            catalog=await catalog_for_run(),
+                                            rebuttal_timeout=min(
+                                                call_timeout,
+                                                max(0, rebuttal_deadline - loop.time()),
+                                            ),
+                                        )
+                                except TimeoutError:
+                                    rebuttals = []
+                                    rebuttal_errors = [
+                                        {
+                                            "error_type": "timeout",
+                                            "message": "Rebuttal time budget exceeded.",
+                                        }
+                                    ]
                                 state["rebuttals"] = rebuttals
                                 state["errors"]["rebuttal"] = rebuttal_errors
                                 persist()

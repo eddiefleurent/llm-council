@@ -4,8 +4,9 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,18 +21,43 @@ from .config import (
 
 logger = logging.getLogger(__name__)
 
-# Retry config for transient failures (429, 5xx)
+# Retry config for transient provider and transport failures.
 _MAX_ATTEMPTS = 4  # 1 initial + 3 retries
 _RETRY_WAIT = [1, 2, 4]  # seconds between attempts
 _RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _MAX_RAW_BODY_BYTES = 2 * 1024 * 1024
+_LINE_BREAK = re.compile(rb"[\r\n]")
+
+
+class _ResponseTooLargeError(ValueError):
+    pass
+
+
+async def _iter_response_lines(response: httpx.Response) -> AsyncIterator[bytes]:
+    """Frame SSE or JSON incrementally, limiting an unterminated line as it arrives."""
+    pending = bytearray()
+    async for chunk in response.aiter_bytes():
+        start = 0
+        for separator in _LINE_BREAK.finditer(chunk):
+            end = separator.start()
+            if len(pending) + end - start > _MAX_RAW_BODY_BYTES:
+                raise _ResponseTooLargeError
+            pending.extend(memoryview(chunk)[start:end])
+            yield bytes(pending)
+            pending.clear()
+            start = separator.end()
+        if len(pending) + len(chunk) - start > _MAX_RAW_BODY_BYTES:
+            raise _ResponseTooLargeError
+        pending.extend(memoryview(chunk)[start:])
+    if pending:
+        yield bytes(pending)
 
 
 @dataclass
 class ModelQueryError:
     """Structured error information from a failed model query."""
 
-    error_type: str  # 'auth', 'rate_limit', 'not_found', 'payment', 'server', 'timeout', 'unknown'
+    error_type: str
     message: str
     status_code: int | None = None
     model: str | None = None
@@ -96,6 +122,7 @@ async def _query_model(
         stall_timeout: Per-attempt idle limit in seconds
         on_delta: Optional async callback invoked with non-empty primary-choice
             content chunks as they arrive
+        on_reset: Optional async callback invoked before retrying after a delta
 
     Returns:
         Response dict with 'content' and optional 'reasoning_details',
@@ -151,12 +178,16 @@ async def _query_model(
         except Exception:
             logger.exception("[%s] on_reset callback failed", model)
 
-    needs_reset = False
-    for attempt in range(_MAX_ATTEMPTS):
-        emitted_delta = False
-        if needs_reset:
+    emitted_delta = False
+
+    async def _wait_before_retry(attempt: int) -> None:
+        nonlocal emitted_delta
+        if emitted_delta:
+            emitted_delta = False
             await _safe_on_reset()
-            needs_reset = False
+        await asyncio.sleep(_RETRY_WAIT[attempt])
+
+    for attempt in range(_MAX_ATTEMPTS):
         try:
             async with (
                 httpx.AsyncClient(timeout=request_timeout) as client,
@@ -232,26 +263,34 @@ async def _query_model(
                 # SSE frames; keep non-data lines for classification.
                 raw_body = bytearray()
 
-                async for line in response.aiter_lines():
+                async for line in _iter_response_lines(response):
                     line = line.strip()
                     # Blank separators and SSE comments (e.g.
                     # ": OPENROUTER PROCESSING" keep-alives) carry no data
                     # but still prove the connection is alive.
-                    if not line or line.startswith(":"):
+                    if not line or line.startswith(b":"):
                         continue
-                    if not line.startswith("data:"):
-                        remaining = _MAX_RAW_BODY_BYTES - len(raw_body)
-                        if remaining > 0:
-                            raw_body.extend((line.encode("utf-8") + b"\n")[:remaining])
+                    if not line.startswith(b"data:"):
+                        if not saw_data and not line.startswith(
+                            (b"event:", b"id:", b"retry:")
+                        ):
+                            if (
+                                len(raw_body) + bool(raw_body) + len(line)
+                                > _MAX_RAW_BODY_BYTES
+                            ):
+                                raise _ResponseTooLargeError
+                            if raw_body:
+                                raw_body.extend(b"\n")
+                            raw_body.extend(line)
                         continue
                     saw_data = True
-                    data_str = line.removeprefix("data:").strip()
-                    if data_str == "[DONE]":
+                    data_str = line.removeprefix(b"data:").strip()
+                    if data_str == b"[DONE]":
                         saw_done = True
                         break
                     try:
                         chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
+                    except json.JSONDecodeError, UnicodeDecodeError:
                         logger.warning("[%s] Skipping unparseable stream chunk", model)
                         continue
                     if not isinstance(chunk, dict):
@@ -298,8 +337,8 @@ async def _query_model(
                     # The whole body was a classic JSON response rather than
                     # SSE frames.
                     try:
-                        parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
+                        parsed = json.loads(raw_body)
+                    except json.JSONDecodeError, UnicodeDecodeError:
                         parsed = None
                     if isinstance(parsed, dict) and "error" in parsed:
                         provider_error = parsed["error"]
@@ -345,8 +384,7 @@ async def _query_model(
                             _MAX_ATTEMPTS,
                             wait,
                         )
-                        needs_reset = emitted_delta
-                        await asyncio.sleep(wait)
+                        await _wait_before_retry(attempt)
                         continue
                     return ModelQueryError(
                         error_type=error_type,
@@ -368,8 +406,7 @@ async def _query_model(
                             _MAX_ATTEMPTS,
                             wait,
                         )
-                        needs_reset = emitted_delta
-                        await asyncio.sleep(wait)
+                        await _wait_before_retry(attempt)
                         continue
                     return ModelQueryError(
                         error_type="incomplete_stream",
@@ -389,8 +426,7 @@ async def _query_model(
                             _MAX_ATTEMPTS,
                             wait,
                         )
-                        needs_reset = emitted_delta
-                        await asyncio.sleep(wait)
+                        await _wait_before_retry(attempt)
                         continue
                     return ModelQueryError(
                         "empty_response",
@@ -420,12 +456,11 @@ async def _query_model(
                     _MAX_ATTEMPTS,
                     wait,
                 )
-                needs_reset = emitted_delta
-                await asyncio.sleep(wait)
+                await _wait_before_retry(attempt)
                 continue
             return ModelQueryError(
                 error_type="timeout",
-                message=f"Request timed out after {timeout}s. All {_MAX_ATTEMPTS} attempts failed.",
+                message=f"Request timed out on all {_MAX_ATTEMPTS} attempts.",
                 model=model,
             )
         except httpx.TransportError as e:
@@ -439,10 +474,20 @@ async def _query_model(
                     _MAX_ATTEMPTS,
                     wait,
                 )
-                needs_reset = emitted_delta
-                await asyncio.sleep(wait)
+                await _wait_before_retry(attempt)
                 continue
-            return ModelQueryError("network", f"Network error: {e}", model=model)
+            logger.warning(
+                "[%s] Network attempts exhausted (%s)", model, type(e).__name__
+            )
+            return ModelQueryError(
+                "network", "Network error while contacting OpenRouter.", model=model
+            )
+        except _ResponseTooLargeError:
+            return ModelQueryError(
+                "response_too_large",
+                "Provider response exceeded the size limit.",
+                model=model,
+            )
         except httpx.HTTPStatusError as e:
             return ModelQueryError(
                 error_type="unknown",

@@ -56,16 +56,16 @@ numbers and one-time audit history; the code remains the source of truth.
 ```text
 create_run ──> running ──"complete" event──────────────> complete
                   │──────"error" event────────────────> failed (sanitized message)
-                  │──────worker exits/cancelled first──> failed ("Generation ended without completion",
-                  │                                              or "Generation cancelled" if it never ran)
-                  └──────found at server startup──────> failed ("Server restarted")
+                  │──────worker exits/cancelled first──> failed + "error" event
+                  └──────found at server startup──────> failed + "error" event ("Server restarted")
 ```
 
-- Each streamed send creates one run (`mode`, `review_mode`) and publishes
-  `run_started` first. Every event is persisted with a global monotonic `seq`
+- Each streamed send commits one run (`mode`, `review_mode`) with its
+  `run_started` event. Every event is persisted with a global monotonic `seq`
   before fan-out, and the SSE frame carries it as `id:`.
-- Only `complete` and `failed` are terminal; `complete_run` rejects other
-  statuses. Terminal transition happens once per sink; later signals are no-ops.
+- Terminal state and its SSE event commit together. Each run can transition
+  once, to `complete` or `failed`. The SQLite database and its sidecars use
+  owner-only permissions on POSIX.
 - A council run whose pipeline hit its deadline still ends `complete` at the run
   level; the failure is in `result.metadata.status` and the resumable checkpoint.
 - The FastAPI lifespan calls `fail_stale_running_runs()` before serving, so runs
@@ -81,6 +81,8 @@ create_run ──> running ──"complete" event──────────�
 - `GET /api/runs/{run_id}` returns status, `last_seq`, and `result`;
   `GET /api/conversations/{id}/active-run` returns the running run, else the
   latest. Deleting conversations deletes their runs and closes subscribers.
+  Run endpoints require the conversation file to exist. A repeated single
+  deletion can clean up run records after an interrupted deletion.
 
 ### Council checkpoint pipeline
 
@@ -107,9 +109,9 @@ stage1 ──> stage2 ──(review_mode != debate)─────────�
 - Rebuttal time is bounded so Stage 3 keeps `min(call timeout, deadline / 3)`;
   if too little remains, rebuttal is skipped with reason `time_budget`.
 - Stage 3 streams coalesced `stage3_delta` chunks (flushed at 256 chars or
-  100 ms). If a retry follows partial output, buffered deltas are flushed and
-  `stage3_reset` tells clients to discard the partial text. Delta/reset callback
-  failures are logged and never fail the model call.
+  100 ms). A retry or provider failure drops buffered text and emits
+  `stage3_reset` if the stream delivered partial output. Delta/reset callback
+  failures are logged without aborting the model call.
 - The pipeline has an overall deadline, while each model call has a separate
   outer deadline. A resume receives a fresh pipeline deadline.
 - A failed pipeline records a resumable failure when the failure is part of the
@@ -120,10 +122,10 @@ stage1 ──> stage2 ──(review_mode != debate)─────────�
 ### Context budgeting
 
 - The history budget is the smallest known context length among target models,
-  minus a 16,384-token output/framing reserve and, for councils, per-member
-  Stage 1 plus Stage 3 synthesis reserves; it is capped at 128,000 and falls
-  back to 48,000 when no fresh cached catalog exists (`get_cached_catalog()`
-  never makes a network call).
+  minus a 16,384-token output/framing reserve and, for multi-model councils,
+  per-member Stage 1 and Stage 2 reserves plus the Stage 3 synthesis reserve.
+  A context-size floor applies to tight windows. The budget is capped at
+  128,000 and falls back to 48,000 when no fresh cached catalog exists.
 - Older history is summarized with the chairman's base model, at most three
   chunks concurrently. Failed summaries keep the original text; exceeding the
   60 s summarization timeout raises `ContextBudgetError`, whose message is safe
@@ -131,8 +133,10 @@ stage1 ──> stage2 ──(review_mode != debate)─────────�
 
 ### OpenRouter calls, model discovery, and transcription
 
-- Model responses stream. Idle stalls, timeouts, rate limits, and transient 5xx
-  responses may retry within a single authoritative outer deadline.
+- Model responses stream. Empty or incomplete responses, transport failures,
+  timeouts, rate limits, and transient 5xx responses can retry within one outer
+  deadline. The client bounds response line buffering and the plain JSON fallback
+  at 2 MiB.
 - Authentication, payment, not-found, and other permanent failures do not retry.
 - Model discovery refreshes are single-flight per process. A failed refresh does
   not partially replace the prior cache.

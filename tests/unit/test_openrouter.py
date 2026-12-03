@@ -110,7 +110,7 @@ async def test_transport_error_retries_after_partial_stream(monkeypatch, succeed
         assert events == ["partial", "reset", "ok"]
     else:
         assert result.error_type == "network"
-        assert "connection lost" in result.message
+        assert result.message == "Network error while contacting OpenRouter."
         assert calls == openrouter._MAX_ATTEMPTS
         assert events == ["partial", "reset"] * (calls - 1) + ["partial"]
 
@@ -375,6 +375,70 @@ async def test_large_multiline_plain_json_completion(monkeypatch):
     )
     result = await openrouter.query_model("model", [{"role": "user", "content": "q"}])
     assert result["content"] == content
+
+
+@pytest.mark.parametrize("separator", [b"", b"\r\n"])
+async def test_oversized_plain_json_is_rejected_before_reading_entire_body(
+    monkeypatch, separator
+):
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(openrouter, "_MAX_RAW_BODY_BYTES", 64)
+    calls = 0
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"first":"' + b"x" * 22 + b'",' + separator
+            yield b'"second":"' + b"y" * 22 + b'",' + separator
+            raise AssertionError("The client continued reading after the size limit")
+
+    def respond(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, stream=OversizedStream())
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    result = await openrouter.query_model("model", [{"role": "user", "content": "q"}])
+    assert result.error_type == "response_too_large"
+    assert calls == 1
+
+
+async def test_partial_stream_resets_before_retry_backoff(monkeypatch):
+    real_client = httpx.AsyncClient
+    events = []
+    responses = iter(
+        [
+            _sse_response({"choices": [{"delta": {"content": "partial"}}]}, done=False),
+            _sse_response({"choices": [{"delta": {"content": "answer"}}]}),
+        ]
+    )
+
+    async def delta(chunk):
+        events.append(chunk)
+
+    async def reset():
+        events.append("reset")
+
+    async def retry_sleep(_delay):
+        assert events == ["partial", "reset"]
+
+    monkeypatch.setattr(openrouter.asyncio, "sleep", retry_sleep)
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(lambda _request: next(responses)),
+            **kwargs,
+        ),
+    )
+    result = await openrouter.query_model(
+        "model", [{"role": "user", "content": "q"}], on_delta=delta, on_reset=reset
+    )
+    assert result["content"] == "answer"
+    assert events == ["partial", "reset", "answer"]
 
 
 async def test_incomplete_stream_retries_then_succeeds(monkeypatch):

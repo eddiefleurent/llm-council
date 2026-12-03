@@ -95,8 +95,9 @@ Each review must contain two fields and nothing else:
 - Input size is checked against model catalog context lengths, reserving output
   capacity. If discovery is unavailable, the conservative fallback is 32000.
 - Context preparation scales dynamically up to 128000 estimated tokens from the
-  cached catalog's minimum model context length minus output and council reserves,
-  falling back to 48000 when no fresh catalog is cached. A UTF-8 character/byte
+  cached catalog's minimum model context length, using output and council reserves
+  and a floor for tight context windows. It falls back to 48000 when no fresh
+  catalog is cached. A UTF-8 byte
   heuristic (`ceil(utf8_bytes / 3.5) + 8`) is used instead of a model-specific
   tokenizer. Evidence is never silently trimmed to make an oversized stage fit.
 - Older history is summarized in chunks, preserving explicit constraints, facts,
