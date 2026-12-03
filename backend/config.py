@@ -39,6 +39,18 @@ OPENROUTER_CALL_TIMEOUT = float(os.getenv("OPENROUTER_CALL_TIMEOUT", "300"))
 # as data, so a long but progressing generation stays alive.
 OPENROUTER_STALL_TIMEOUT = float(os.getenv("OPENROUTER_STALL_TIMEOUT", "60"))
 
+# Default reasoning effort sent to OpenRouter for models that advertise
+# unified reasoning support ("low", "medium", "high", or "off" to omit).
+_VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "off"})
+_raw_reasoning_effort = (
+    os.getenv("OPENROUTER_REASONING_EFFORT", "medium").strip().lower()
+)
+OPENROUTER_REASONING_EFFORT = (
+    _raw_reasoning_effort
+    if _raw_reasoning_effort in _VALID_REASONING_EFFORTS
+    else "medium"
+)
+
 # End-to-end deadline (seconds) for a full 3-stage council run.
 COUNCIL_DEADLINE_SECONDS = float(os.getenv("COUNCIL_DEADLINE_SECONDS", "900"))
 

@@ -7,8 +7,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from .config import get_council_config
+from .config import OPENROUTER_REASONING_EFFORT, get_council_config
 from .file_ingestion import AttachmentPayload, build_attachment_context_block
+from .models import get_cached_catalog, model_supports_reasoning
 from .openrouter import ModelQueryError, query_model
 
 logger = logging.getLogger(__name__)
@@ -38,11 +39,19 @@ Conversation:
 {chunk}
 
 Concise summary:"""
+    catalog = get_cached_catalog()
+    info = catalog.get(model.removesuffix(":online")) if catalog else None
+    is_reasoning = model_supports_reasoning(info)
+    query_kwargs: dict[str, Any] = {
+        "timeout": 30.0,
+        "max_tokens": 4096 if is_reasoning else 2048,
+    }
+    if is_reasoning and OPENROUTER_REASONING_EFFORT != "off":
+        query_kwargs["reasoning"] = {"effort": "low"}
     response = await query_model(
         model,
         [{"role": "user", "content": summary_prompt}],
-        timeout=30.0,
-        max_tokens=2048,
+        **query_kwargs,
     )
     if (
         isinstance(response, ModelQueryError)

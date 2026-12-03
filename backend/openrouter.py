@@ -26,6 +26,7 @@ _MAX_ATTEMPTS = 4  # 1 initial + 3 retries
 _RETRY_WAIT = [1, 2, 4]  # seconds between attempts
 _RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _MAX_RAW_BODY_BYTES = 2 * 1024 * 1024
+_MAX_ADAPTIVE_MAX_TOKENS = 32768
 _LINE_BREAK = re.compile(rb"[\r\n]")
 
 
@@ -104,8 +105,10 @@ async def _query_model(
     max_tokens: int = 4096,
     response_format: dict | None = None,
     context_limit: int = 32000,
+    reasoning: dict[str, Any] | None = None,
     on_delta: Callable[[str], Awaitable[None]] | None = None,
     on_reset: Callable[[], Awaitable[None]] | None = None,
+    _tracker: dict[str, Any] | None = None,
 ) -> dict[str, Any] | ModelQueryError:
     """
     Query a single model via OpenRouter API.
@@ -142,24 +145,15 @@ async def _query_model(
         "Content-Type": "application/json",
     }
 
-    payload = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-
-    if response_format is not None:
-        payload["response_format"] = response_format
-        payload["provider"] = {"require_parameters": True}
-
-    stall = min(stall_timeout, timeout)
-    request_timeout = httpx.Timeout(
-        connect=min(15.0, stall),
-        read=stall,
-        write=min(30.0, stall),
-        pool=stall,
+    tracker = (
+        _tracker
+        if _tracker is not None
+        else {
+            "attempt": 0,
+            "last_failure": None,
+            "saw_reasoning": False,
+            "saw_content": False,
+        }
     )
 
     async def _safe_on_delta(chunk: str) -> None:
@@ -179,6 +173,10 @@ async def _query_model(
             logger.exception("[%s] on_reset callback failed", model)
 
     emitted_delta = False
+    current_max_tokens = max_tokens
+    current_reasoning = dict(reasoning) if reasoning is not None else None
+    length_retry_used = False
+    reasoning_fallback_used = False
 
     async def _wait_before_retry(attempt: int) -> None:
         nonlocal emitted_delta
@@ -188,6 +186,32 @@ async def _query_model(
         await asyncio.sleep(_RETRY_WAIT[attempt])
 
     for attempt in range(_MAX_ATTEMPTS):
+        tracker["attempt"] = attempt + 1
+        tracker["saw_reasoning"] = False
+        tracker["saw_content"] = False
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise TimeoutError
+        stall = min(stall_timeout, max(0.1, remaining))
+        request_timeout = httpx.Timeout(
+            connect=min(15.0, stall),
+            read=stall,
+            write=min(30.0, stall),
+            pool=stall,
+        )
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": current_max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+            payload["provider"] = {"require_parameters": True}
+        if current_reasoning is not None:
+            payload["reasoning"] = current_reasoning
+
         try:
             async with (
                 httpx.AsyncClient(timeout=request_timeout) as client,
@@ -195,6 +219,21 @@ async def _query_model(
                     "POST", OPENROUTER_API_URL, headers=headers, json=payload
                 ) as response,
             ):
+                # Defensive fallback if an endpoint rejects the unified reasoning param.
+                if (
+                    response.status_code == 400
+                    and current_reasoning is not None
+                    and not reasoning_fallback_used
+                    and attempt < _MAX_ATTEMPTS - 1
+                ):
+                    logger.warning(
+                        "[%s] HTTP 400 with reasoning=%s; retrying without reasoning parameter",
+                        model,
+                        current_reasoning,
+                    )
+                    current_reasoning = None
+                    reasoning_fallback_used = True
+                    continue
                 # Non-retriable errors — return immediately
                 if response.status_code == 401:
                     return ModelQueryError(
@@ -229,6 +268,7 @@ async def _query_model(
                         else f"OpenRouter server error (HTTP {response.status_code})."
                     )
                     if attempt < _MAX_ATTEMPTS - 1:
+                        tracker["last_failure"] = message_text.rstrip(".")
                         wait = _RETRY_WAIT[attempt]
                         logger.warning(
                             "[%s] %s (attempt %d/%d), retrying in %ds...",
@@ -309,13 +349,16 @@ async def _query_model(
                         delta = choice.get("delta") or {}
                         chunk_content = delta.get("content")
                         if chunk_content:
+                            tracker["saw_content"] = True
                             content_parts.append(chunk_content)
                             if on_delta is not None:
                                 emitted_delta = True
                                 await _safe_on_delta(chunk_content)
                         if delta.get("reasoning"):
+                            tracker["saw_reasoning"] = True
                             reasoning_parts.append(delta["reasoning"])
                         for detail in delta.get("reasoning_details") or []:
+                            tracker["saw_reasoning"] = True
                             idx = detail.get("index", len(reasoning_details))
                             if idx in reasoning_details:
                                 merged = reasoning_details[idx]
@@ -374,6 +417,9 @@ async def _query_model(
                         err_code in _RETRIABLE_STATUS_CODES
                         and attempt < _MAX_ATTEMPTS - 1
                     ):
+                        tracker["last_failure"] = (
+                            f"provider error {err_code}: {err_msg}"
+                        )
                         wait = _RETRY_WAIT[attempt]
                         logger.warning(
                             "[%s] Provider error %s: %s (attempt %d/%d), retrying in %ds...",
@@ -398,6 +444,7 @@ async def _query_model(
                     # finish_reason, no [DONE]) — accumulated content may be
                     # truncated mid-generation and must not be accepted.
                     if attempt < _MAX_ATTEMPTS - 1:
+                        tracker["last_failure"] = "stream ended before completion"
                         wait = _RETRY_WAIT[attempt]
                         logger.warning(
                             "[%s] Stream ended before completion (attempt %d/%d), retrying in %ds...",
@@ -416,6 +463,57 @@ async def _query_model(
 
                 content = "".join(content_parts)
                 if not content.strip():
+                    if finish_reason == "length":
+                        tracker["last_failure"] = (
+                            "empty response with finish_reason=length "
+                            f"at max_tokens={current_max_tokens}"
+                        )
+                        # Token-budget exhaustion (typically reasoning consuming all
+                        # max_tokens). Never blindly repeat the same call; allow at
+                        # most one adaptive retry with lower reasoning effort and/or
+                        # higher max_tokens when headroom exists.
+                        if not length_retry_used and attempt < _MAX_ATTEMPTS - 1:
+                            next_reasoning = current_reasoning
+                            if current_reasoning is not None and current_reasoning.get(
+                                "effort"
+                            ) not in (None, "low"):
+                                next_reasoning = {**current_reasoning, "effort": "low"}
+                            headroom = max(0, context_limit - estimated_tokens)
+                            bumped_max = min(
+                                current_max_tokens * 2,
+                                headroom,
+                                _MAX_ADAPTIVE_MAX_TOKENS,
+                            )
+                            changed = (
+                                next_reasoning != current_reasoning
+                                or bumped_max > current_max_tokens
+                            )
+                            if changed:
+                                length_retry_used = True
+                                current_reasoning = next_reasoning
+                                if bumped_max > current_max_tokens:
+                                    current_max_tokens = bumped_max
+                                logger.warning(
+                                    "[%s] Empty response with finish_reason=length "
+                                    "(attempt %d/%d); retrying once with "
+                                    "max_tokens=%d, reasoning=%s",
+                                    model,
+                                    attempt + 1,
+                                    _MAX_ATTEMPTS,
+                                    current_max_tokens,
+                                    current_reasoning,
+                                )
+                                await _wait_before_retry(attempt)
+                                continue
+                        return ModelQueryError(
+                            "empty_response",
+                            f"Model exhausted max_tokens ({current_max_tokens}) "
+                            "before producing usable text.",
+                            model=model,
+                        )
+                    tracker["last_failure"] = (
+                        f"empty response (finish_reason={finish_reason})"
+                    )
                     if attempt < _MAX_ATTEMPTS - 1:
                         wait = _RETRY_WAIT[attempt]
                         logger.warning(
@@ -448,6 +546,7 @@ async def _query_model(
 
         except httpx.TimeoutException:
             if attempt < _MAX_ATTEMPTS - 1:
+                tracker["last_failure"] = "stream stall/timeout"
                 wait = _RETRY_WAIT[attempt]
                 logger.warning(
                     "[%s] Timeout (attempt %d/%d), retrying in %ds...",
@@ -465,6 +564,7 @@ async def _query_model(
             )
         except httpx.TransportError as e:
             if attempt < _MAX_ATTEMPTS - 1:
+                tracker["last_failure"] = f"network error ({type(e).__name__})"
                 wait = _RETRY_WAIT[attempt]
                 logger.warning(
                     "[%s] Network error: %s (attempt %d/%d), retrying in %ds...",
@@ -510,24 +610,42 @@ async def query_model(
     messages: list[dict[str, str]],
     timeout: float = OPENROUTER_CALL_TIMEOUT,
     *,
+    reasoning: dict[str, Any] | None = None,
     on_delta: Callable[[str], Awaitable[None]] | None = None,
     on_reset: Callable[[], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | ModelQueryError:
     """Bound all attempts and retry waits by one total call deadline."""
     started = time.monotonic()
+    tracker: dict[str, Any] = {
+        "attempt": 0,
+        "last_failure": None,
+        "saw_reasoning": False,
+        "saw_content": False,
+    }
     try:
         async with asyncio.timeout(timeout):
             result = await _query_model(
                 model,
                 messages,
                 timeout,
+                reasoning=reasoning,
                 on_delta=on_delta,
                 on_reset=on_reset,
+                _tracker=tracker,
                 **kwargs,
             )
     except TimeoutError:
-        result = ModelQueryError("timeout", "Model call deadline exceeded", model=model)
+        if tracker["last_failure"]:
+            message = (
+                f"Model call deadline exceeded ({tracker['last_failure']}; "
+                f"attempt {tracker['attempt']}/{_MAX_ATTEMPTS})"
+            )
+        elif tracker["saw_reasoning"] and not tracker["saw_content"]:
+            message = "Model call deadline exceeded while streaming reasoning"
+        else:
+            message = "Model call deadline exceeded"
+        result = ModelQueryError("timeout", message, model=model)
     if isinstance(result, ModelQueryError):
         result.latency_seconds = round(time.monotonic() - started, 3)
     return result

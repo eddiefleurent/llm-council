@@ -29,6 +29,7 @@ class ModelInfo:
     description: str | None = None
     created: int | None = None  # Unix timestamp
     supported_parameters: list[str] = field(default_factory=list)
+    max_completion_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +72,14 @@ def get_cached_catalog() -> dict[str, ModelInfo] | None:
     if not _cache.is_stale() and _cache.models_by_id:
         return _cache.models_by_id
     return None
+
+
+def model_supports_reasoning(info: ModelInfo | None) -> bool:
+    """Return True when OpenRouter metadata advertises unified reasoning support."""
+    if info is None:
+        return False
+    params = getattr(info, "supported_parameters", None) or ()
+    return "reasoning" in params
 
 
 # Priority providers - these appear at the top of the selection UI
@@ -142,8 +151,15 @@ def _parse_model(model_data: dict[str, Any]) -> ModelInfo | None:
     )  # Convert to per-million
     completion_price = _safe_float(pricing.get("completion", 0)) * 1_000_000
 
-    # Safe conversion of context_length
+    # Safe conversion of context_length and provider max_completion_tokens
     context_length = _safe_int(model_data.get("context_length", 0))
+    top_provider = model_data.get("top_provider")
+    raw_max_completion = (
+        _safe_int(top_provider.get("max_completion_tokens", 0))
+        if isinstance(top_provider, dict)
+        else 0
+    )
+    max_completion_tokens = raw_max_completion if raw_max_completion > 0 else None
 
     return ModelInfo(
         id=model_id,
@@ -155,6 +171,7 @@ def _parse_model(model_data: dict[str, Any]) -> ModelInfo | None:
         description=model_data.get("description"),
         created=model_data.get("created"),
         supported_parameters=model_data.get("supported_parameters") or [],
+        max_completion_tokens=max_completion_tokens,
     )
 
 
