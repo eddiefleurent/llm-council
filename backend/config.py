@@ -34,10 +34,17 @@ OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 # Total deadline (seconds) for one model call across all retry attempts.
 OPENROUTER_CALL_TIMEOUT = float(os.getenv("OPENROUTER_CALL_TIMEOUT", "300"))
 
-# Max seconds a streamed response may receive no data at all before the
-# attempt counts as stalled and is retried. Provider keep-alive frames count
-# as data, so a long but progressing generation stays alive.
+# Max seconds a streamed response may go without real model output/progress
+# before the attempt counts as stalled and is retried. SSE keep-alive comments
+# (": OPENROUTER PROCESSING") do not reset this timer, so a wedged upstream
+# worker is retried instead of burning the full call deadline.
 OPENROUTER_STALL_TIMEOUT = float(os.getenv("OPENROUTER_STALL_TIMEOUT", "60"))
+
+# Max seconds to wait for the first real model output (content or reasoning)
+# before treating a keep-alive-only stream as wedged and retrying.
+OPENROUTER_FIRST_TOKEN_TIMEOUT = float(
+    os.getenv("OPENROUTER_FIRST_TOKEN_TIMEOUT", "90")
+)
 
 # Default reasoning effort sent to OpenRouter for models that advertise
 # unified reasoning support ("low", "medium", "high", or "off" to omit).

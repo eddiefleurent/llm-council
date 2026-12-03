@@ -940,3 +940,176 @@ async def test_adaptive_length_retry_respects_provider_max_completion_tokens(
     assert isinstance(result2, openrouter.ModelQueryError)
     assert result2.error_type == "empty_response"
     assert len(payloads2) == 1
+
+
+async def test_keepalive_only_stream_times_out_and_retries_to_success(monkeypatch):
+    import asyncio
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+    attempts = 0
+
+    class KeepaliveOnlyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(50):
+                yield b": OPENROUTER PROCESSING\n\n"
+                await asyncio.sleep(0.015)
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(200, stream=KeepaliveOnlyStream())
+        return _sse_response(
+            {"choices": [{"delta": {"content": "recovered"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    result = await openrouter.query_model(
+        "~x-ai/grok-latest",
+        [{"role": "user", "content": "q"}],
+        timeout=2.0,
+        stall_timeout=5.0,
+        first_token_timeout=0.05,
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "recovered"
+    assert result["attempts"] == 2
+    assert result["latency_seconds"] < 1.0
+
+
+async def test_configured_first_token_timeout_shorter_than_stall_timeout_is_honored(
+    monkeypatch,
+):
+    import asyncio
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+    monkeypatch.setattr(openrouter, "OPENROUTER_FIRST_TOKEN_TIMEOUT", 0.05)
+    attempts = 0
+
+    class KeepaliveOnlyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(50):
+                yield b": OPENROUTER PROCESSING\n\n"
+                await asyncio.sleep(0.015)
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(200, stream=KeepaliveOnlyStream())
+        return _sse_response(
+            {"choices": [{"delta": {"content": "fast-retry"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    result = await openrouter.query_model(
+        "~x-ai/grok-latest",
+        [{"role": "user", "content": "q"}],
+        timeout=2.0,
+        stall_timeout=5.0,
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "fast-retry"
+    assert result["attempts"] == 2
+    assert result["latency_seconds"] < 1.0
+
+
+async def test_midstream_keepalive_stall_triggers_on_reset_and_retries(monkeypatch):
+    import asyncio
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(openrouter, "_RETRY_WAIT", [0, 0, 0])
+    attempts = 0
+
+    class MidstreamStallStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices": [{"delta": {"content": "partial"}}]}\n\n'
+            for _ in range(50):
+                yield b": OPENROUTER PROCESSING\n\n"
+                await asyncio.sleep(0.015)
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(200, stream=MidstreamStallStream())
+        return _sse_response(
+            {"choices": [{"delta": {"content": "fresh"}, "finish_reason": "stop"}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    events: list[str] = []
+
+    async def on_delta(chunk: str) -> None:
+        events.append(f"delta:{chunk}")
+
+    async def on_reset() -> None:
+        events.append("reset")
+
+    result = await openrouter.query_model(
+        "~x-ai/grok-latest",
+        [{"role": "user", "content": "q"}],
+        timeout=2.0,
+        stall_timeout=0.05,
+        on_delta=on_delta,
+        on_reset=on_reset,
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "fresh"
+    assert events == ["delta:partial", "reset", "delta:fresh"]
+
+
+async def test_slow_progressing_reasoning_stream_survives_past_stall_timeout(
+    monkeypatch,
+):
+    import asyncio
+
+    real_client = httpx.AsyncClient
+
+    class SlowProgressStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for idx in range(5):
+                yield (
+                    f'data: {{"choices": [{{"delta": {{"reasoning": "step {idx}"}}}}]}}\n\n'
+                ).encode()
+                await asyncio.sleep(0.02)
+            yield b'data: {"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    monkeypatch.setattr(
+        openrouter.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, stream=SlowProgressStream())
+            ),
+            **kwargs,
+        ),
+    )
+
+    result = await openrouter.query_model(
+        "~x-ai/grok-latest",
+        [{"role": "user", "content": "q"}],
+        timeout=2.0,
+        stall_timeout=0.06,
+    )
+    assert isinstance(result, dict)
+    assert result["content"] == "done"
+    assert result["attempts"] == 1
