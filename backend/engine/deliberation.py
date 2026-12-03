@@ -85,6 +85,27 @@ def _reasoning_config(
     return {"effort": stage_effort or OPENROUTER_REASONING_EFFORT}
 
 
+def _combine_token_caps(*caps: int | None) -> int | None:
+    """Return the tightest positive integer cap, or None if none apply."""
+    positive = [c for c in caps if isinstance(c, int) and c > 0]
+    return min(positive) if positive else None
+
+
+def _downstream_stage_output_cap(
+    downstream_min_ctx: int,
+    messages: list[dict[str, str]],
+    *,
+    num_candidates: int,
+    num_reviewers: int,
+) -> int:
+    """Bound per-candidate/per-review output so downstream reviews and synthesis fit."""
+    conv_tokens = sum(estimate_tokens(m.get("content", "")) for m in messages)
+    framing_and_synthesis = 2048 + min(STAGE3_MAX_TOKENS, downstream_min_ctx // 4)
+    available = max(0, downstream_min_ctx - conv_tokens - framing_and_synthesis)
+    slots = max(1, num_candidates + num_reviewers)
+    return max(1024, available // slots)
+
+
 def _normalize_council_models(council_models: list[str] | None) -> list[str]:
     """Resolve council models from input or configured defaults."""
     if council_models is None:
@@ -144,6 +165,7 @@ async def stage1_collect_responses(
     *,
     catalog: dict[str, ModelInfo] | None = None,
     on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    max_output_tokens: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Stage 1: Collect individual responses from all council models.
@@ -182,16 +204,21 @@ async def stage1_collect_responses(
         is_reasoning = model_supports_reasoning(info)
         limit = await model_context_limit(model, catalog=resolved_catalog)
         default_max = STAGE1_REASONING_MAX_TOKENS if is_reasoning else STAGE1_MAX_TOKENS
+        effective_cap = _combine_token_caps(
+            getattr(info, "max_completion_tokens", None), max_output_tokens
+        )
         max_tokens = _resolve_max_tokens(
             default_max,
             stage1_messages,
             limit,
-            max_completion_tokens=getattr(info, "max_completion_tokens", None),
+            max_completion_tokens=effective_cap,
         )
         query_kwargs: dict[str, Any] = {
             "max_tokens": max_tokens,
             "context_limit": limit,
         }
+        if effective_cap is not None:
+            query_kwargs["max_completion_tokens"] = effective_cap
         reasoning = _reasoning_config(info)
         if reasoning is not None:
             query_kwargs["reasoning"] = reasoning
@@ -267,6 +294,7 @@ async def stage2_collect_rankings(
     catalog: dict[str, ModelInfo] | None = None,
     review_timeout: float | None = None,
     on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    max_output_tokens: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
     """Collect readable evaluations and complete, required rankings."""
     models = _normalize_council_models(council_models)
@@ -321,11 +349,14 @@ async def stage2_collect_rankings(
             info is not None and "structured_outputs" in info.supported_parameters
         )
         limit = await model_context_limit(model, catalog=resolved_catalog)
+        effective_cap = _combine_token_caps(
+            getattr(info, "max_completion_tokens", None), max_output_tokens
+        )
         max_tokens = _resolve_max_tokens(
             STAGE2_MAX_TOKENS,
             messages,
             limit,
-            max_completion_tokens=getattr(info, "max_completion_tokens", None),
+            max_completion_tokens=effective_cap,
         )
         reasoning = _reasoning_config(info, stage_effort="low")
         deadline = time.monotonic() + budget
@@ -335,6 +366,8 @@ async def stage2_collect_rankings(
             "response_format": schema if supported else None,
             "context_limit": limit,
         }
+        if effective_cap is not None:
+            query_kwargs["max_completion_tokens"] = effective_cap
         if reasoning is not None:
             query_kwargs["reasoning"] = reasoning
         response = await query_fn(
@@ -369,7 +402,7 @@ async def stage2_collect_rankings(
                     STAGE2_MAX_TOKENS,
                     retry_messages,
                     limit,
-                    max_completion_tokens=getattr(info, "max_completion_tokens", None),
+                    max_completion_tokens=effective_cap,
                 )
                 retry_kwargs: dict[str, Any] = {
                     "timeout": remaining,
@@ -377,6 +410,8 @@ async def stage2_collect_rankings(
                     "response_format": None,
                     "context_limit": limit,
                 }
+                if effective_cap is not None:
+                    retry_kwargs["max_completion_tokens"] = effective_cap
                 if reasoning is not None:
                     retry_kwargs["reasoning"] = reasoning
                 try:
@@ -490,17 +525,20 @@ async def stage2_rebuttal(
         default_max = (
             REBUTTAL_REASONING_MAX_TOKENS if is_reasoning else REBUTTAL_MAX_TOKENS
         )
+        provider_cap = _combine_token_caps(getattr(info, "max_completion_tokens", None))
         max_tokens = _resolve_max_tokens(
             default_max,
             messages,
             limit,
-            max_completion_tokens=getattr(info, "max_completion_tokens", None),
+            max_completion_tokens=provider_cap,
         )
         rebut_kwargs: dict[str, Any] = {
             "timeout": budget,
             "max_tokens": max_tokens,
             "context_limit": limit,
         }
+        if provider_cap is not None:
+            rebut_kwargs["max_completion_tokens"] = provider_cap
         reasoning = _reasoning_config(info, stage_effort="low")
         if reasoning is not None:
             rebut_kwargs["reasoning"] = reasoning
@@ -622,11 +660,12 @@ async def stage3_synthesize_final(
     is_reasoning = model_supports_reasoning(info)
     limit = await model_context_limit(chairman_model, catalog=resolved_catalog)
     default_max = STAGE3_REASONING_MAX_TOKENS if is_reasoning else STAGE3_MAX_TOKENS
+    provider_cap = _combine_token_caps(getattr(info, "max_completion_tokens", None))
     max_tokens = _resolve_max_tokens(
         default_max,
         messages,
         limit,
-        max_completion_tokens=getattr(info, "max_completion_tokens", None),
+        max_completion_tokens=provider_cap,
     )
     query_fn = _resolve_dep("query_model")
 
@@ -634,6 +673,8 @@ async def stage3_synthesize_final(
         "max_tokens": max_tokens,
         "context_limit": limit,
     }
+    if provider_cap is not None:
+        query_kwargs["max_completion_tokens"] = provider_cap
     reasoning = _reasoning_config(info)
     if reasoning is not None:
         query_kwargs["reasoning"] = reasoning
@@ -1025,15 +1066,18 @@ async def chairman_direct_response(
     is_reasoning = model_supports_reasoning(info)
     limit = await model_context_limit(chairman_model, catalog=resolved_catalog)
     default_max = STAGE3_REASONING_MAX_TOKENS if is_reasoning else STAGE3_MAX_TOKENS
+    provider_cap = _combine_token_caps(getattr(info, "max_completion_tokens", None))
     query_kwargs: dict[str, Any] = {
         "max_tokens": _resolve_max_tokens(
             default_max,
             messages,
             limit,
-            max_completion_tokens=getattr(info, "max_completion_tokens", None),
+            max_completion_tokens=provider_cap,
         ),
         "context_limit": limit,
     }
+    if provider_cap is not None:
+        query_kwargs["max_completion_tokens"] = provider_cap
     reasoning = _reasoning_config(info)
     if reasoning is not None:
         query_kwargs["reasoning"] = reasoning
@@ -1234,16 +1278,50 @@ async def run_full_council(
     persist()
     try:
         async with asyncio.timeout(deadline_seconds):
+            reviewers = (
+                [base_chairman]
+                if state["review_mode"] == "analyst"
+                else base_council_models
+            )
+            downstream_cap_cache: int | None = None
+
+            async def downstream_cap_for_run() -> int | None:
+                nonlocal downstream_cap_cache
+                if downstream_cap_cache is not None:
+                    return downstream_cap_cache
+                run_catalog = await catalog_for_run()
+                downstream_models = [base_chairman, *reviewers]
+                if not downstream_models:
+                    return None
+                downstream_limits = [
+                    await model_context_limit(m, catalog=run_catalog)
+                    for m in downstream_models
+                ]
+                downstream_cap_cache = _downstream_stage_output_cap(
+                    min(downstream_limits),
+                    messages,
+                    num_candidates=len(stage1_models),
+                    num_reviewers=len(reviewers),
+                )
+                return downstream_cap_cache
+
             if not state.get("stage1"):
                 await emit({"type": "stage1_start"})
+                stage1_kwargs: dict[str, Any] = {
+                    "catalog": await catalog_for_run(),
+                    "on_event": emit,
+                }
+                if stage1_fn is stage1_collect_responses:
+                    cap = await downstream_cap_for_run()
+                    if cap is not None:
+                        stage1_kwargs["max_output_tokens"] = cap
                 (
                     state["stage1"],
                     state["errors"]["stage1"],
                 ) = await stage1_fn(
                     messages,
                     stage1_models,
-                    catalog=await catalog_for_run(),
-                    on_event=emit,
+                    **stage1_kwargs,
                 )
                 persist()
             await emit(
@@ -1263,11 +1341,15 @@ async def run_full_council(
                 active_stage = "stage2"
                 if "stage2" not in state:
                     await emit({"type": "stage2_start"})
-                    reviewers = (
-                        [base_chairman]
-                        if state["review_mode"] == "analyst"
-                        else base_council_models
-                    )
+                    stage2_kwargs: dict[str, Any] = {
+                        "context": messages,
+                        "catalog": await catalog_for_run(),
+                        "on_event": emit,
+                    }
+                    if stage2_fn is stage2_collect_rankings:
+                        cap = await downstream_cap_for_run()
+                        if cap is not None:
+                            stage2_kwargs["max_output_tokens"] = cap
                     (
                         state["stage2"],
                         state["label_to_model"],
@@ -1276,9 +1358,7 @@ async def run_full_council(
                         current,
                         state["stage1"],
                         reviewers,
-                        context=messages,
-                        catalog=await catalog_for_run(),
-                        on_event=emit,
+                        **stage2_kwargs,
                     )
                     persist()
                 mapping = state["label_to_model"]

@@ -1207,3 +1207,101 @@ async def test_reasoning_models_receive_stage_effort_and_expanded_max_tokens(
     assert not s3_err
     assert calls[0][1]["max_tokens"] == 16384
     assert calls[0][1]["reasoning"] == {"effort": "medium"}
+
+
+async def test_mixed_window_council_caps_stage1_and_stage2_for_smaller_chairman(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from backend.context import estimate_tokens
+    from backend.models import ModelInfo
+
+    catalog = {
+        "reasoning/a": ModelInfo(
+            id="reasoning/a",
+            name="A",
+            provider="reasoning",
+            context_length=200_000,
+            pricing_prompt=1.0,
+            pricing_completion=5.0,
+            supported_parameters=["reasoning", "structured_outputs"],
+            max_completion_tokens=32_000,
+        ),
+        "reasoning/b": ModelInfo(
+            id="reasoning/b",
+            name="B",
+            provider="reasoning",
+            context_length=200_000,
+            pricing_prompt=1.0,
+            pricing_completion=5.0,
+            supported_parameters=["reasoning", "structured_outputs"],
+            max_completion_tokens=32_000,
+        ),
+        "small/chairman": ModelInfo(
+            id="small/chairman",
+            name="Chairman",
+            provider="small",
+            context_length=32_000,
+            pricing_prompt=1.0,
+            pricing_completion=2.0,
+            supported_parameters=["structured_outputs"],
+            max_completion_tokens=8_000,
+        ),
+    }
+
+    async def fake_available():
+        return SimpleNamespace(models_by_id=catalog)
+
+    stage1_calls: list[dict] = []
+    stage3_prompt_tokens: list[int] = []
+    stage3_max_tokens: list[int] = []
+
+    async def fake_query(model, messages, **kwargs):
+        if (
+            model in ("reasoning/a", "reasoning/b")
+            and kwargs.get("response_format") is None
+        ):
+            stage1_calls.append(kwargs)
+            # Simulate answers near the capped max_tokens (~3.5 chars/token).
+            return {"content": "a" * (kwargs["max_tokens"] * 3)}
+        if kwargs.get("response_format") is not None:
+            return {
+                "content": json.dumps(
+                    {
+                        "evaluation": "Concise comparison.",
+                        "final_ranking": ["Response A", "Response B"],
+                    }
+                )
+            }
+        # Stage 3 synthesis call to small/chairman
+        stage3_prompt_tokens.append(
+            sum(estimate_tokens(m.get("content", "")) for m in messages)
+        )
+        stage3_max_tokens.append(kwargs["max_tokens"])
+        assert stage3_prompt_tokens[-1] + kwargs["max_tokens"] <= 32_000
+        return {"content": "final synthesis"}
+
+    monkeypatch.setattr(council, "get_available_models", fake_available)
+    monkeypatch.setattr(council, "query_model", fake_query)
+
+    # ~10,000 estimated tokens of conversation context.
+    large_conv = [{"role": "user", "content": "x" * 35_000}]
+    s1, s2, s3, _meta = await council.run_full_council(
+        large_conv,
+        council_models=["reasoning/a", "reasoning/b"],
+        chairman_model="small/chairman",
+        web_search_enabled=False,
+    )
+    assert len(s1) == 2
+    assert len(s2) == 2
+    assert s3["response"] == "final synthesis"
+    assert len(stage1_calls) == 2
+    # Both panelists capped well below 16384 AND carry matching max_completion_tokens.
+    for kw in stage1_calls:
+        assert kw["max_tokens"] < 8192
+        assert kw["max_completion_tokens"] == kw["max_tokens"]
+    assert (
+        stage3_prompt_tokens
+        and stage3_prompt_tokens[0] + stage3_max_tokens[0] <= 32_000
+    )

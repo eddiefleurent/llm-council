@@ -105,6 +105,7 @@ async def _query_model(
     max_tokens: int = 4096,
     response_format: dict | None = None,
     context_limit: int = 32000,
+    max_completion_tokens: int | None = None,
     reasoning: dict[str, Any] | None = None,
     on_delta: Callable[[str], Awaitable[None]] | None = None,
     on_reset: Callable[[], Awaitable[None]] | None = None,
@@ -479,11 +480,13 @@ async def _query_model(
                             ) not in (None, "low"):
                                 next_reasoning = {**current_reasoning, "effort": "low"}
                             headroom = max(0, context_limit - estimated_tokens)
-                            bumped_max = min(
-                                current_max_tokens * 2,
-                                headroom,
-                                _MAX_ADAPTIVE_MAX_TOKENS,
-                            )
+                            ceiling = min(headroom, _MAX_ADAPTIVE_MAX_TOKENS)
+                            if (
+                                isinstance(max_completion_tokens, int)
+                                and max_completion_tokens > 0
+                            ):
+                                ceiling = min(ceiling, max_completion_tokens)
+                            bumped_max = min(current_max_tokens * 2, ceiling)
                             changed = (
                                 next_reasoning != current_reasoning
                                 or bumped_max > current_max_tokens
@@ -610,6 +613,7 @@ async def query_model(
     messages: list[dict[str, str]],
     timeout: float = OPENROUTER_CALL_TIMEOUT,
     *,
+    max_completion_tokens: int | None = None,
     reasoning: dict[str, Any] | None = None,
     on_delta: Callable[[str], Awaitable[None]] | None = None,
     on_reset: Callable[[], Awaitable[None]] | None = None,
@@ -629,6 +633,7 @@ async def query_model(
                 model,
                 messages,
                 timeout,
+                max_completion_tokens=max_completion_tokens,
                 reasoning=reasoning,
                 on_delta=on_delta,
                 on_reset=on_reset,
